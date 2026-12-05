@@ -4,6 +4,8 @@ import { useChatStore } from '../stores/chatStore';
 import ChatMessage from '@/components/ChatMessage';
 import SystemMessageGroup from '@/components/SystemMessageGroup';
 import PromptInput from '@/components/PromptInput';
+import ToolApprovalPanel from '@/components/ToolApprovalPanel';
+import QuestionPanel from '@/components/QuestionPanel';
 import { Sparkles } from 'lucide-react';
 import gsap from 'gsap';
 import { useGSAP } from '@gsap/react';
@@ -47,8 +49,10 @@ const EmptyState = () => {
 };
 
 const ChatWindow: React.FC = () => {
-  const { chats, activeChatId, connect, disconnect, sendMessage, isConnected, updateChatTitle, addChat } = useChatStore();
+  const { chats, activeChatId, pendingApprovals, pendingQuestions, connect, disconnect, sendMessage, isConnected, updateChatTitle, addChat } = useChatStore();
   const activeChat = chats.find((c) => c.id === activeChatId);
+  const activeApprovals = activeChatId ? (pendingApprovals[activeChatId] || []) : [];
+  const activeQuestions = activeChatId ? (pendingQuestions[activeChatId] || []) : [];
   const scrollRef = useRef<HTMLDivElement>(null);
 
   const [isEditingTitle, setIsEditingTitle] = React.useState(false);
@@ -202,7 +206,16 @@ const ChatWindow: React.FC = () => {
         </div>
       </div>
 
-      <PromptInput onSend={handleSend} disabled={activeChat?.isTyping} />
+      <PromptInput
+        onSend={handleSend}
+        disabled={activeChat?.isTyping || activeQuestions.length > 0}
+        topSlot={
+          <>
+            <ToolApprovalPanel approvals={activeApprovals} />
+            <QuestionPanel questions={activeQuestions} />
+          </>
+        }
+      />
     </div>
   );
 };

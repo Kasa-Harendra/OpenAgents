@@ -11,6 +11,35 @@ export interface Message {
   agentName?: string;
 }
 
+export interface PendingApproval {
+  approval_id: string;
+  session_id: string;
+  agent_name?: string;
+  tool_name: string;
+  tool_input: string;
+  risk_level: 'low' | 'medium' | 'high';
+  reason: string;
+  preset: string;
+  step?: number;
+}
+
+export interface QuestionOption {
+  id: string;
+  label: string;
+  description?: string | null;
+}
+
+export interface PendingQuestion {
+  question_id: string;
+  session_id: string;
+  agent_name?: string;
+  question: string;
+  options: QuestionOption[];
+  multi_select: boolean;
+  allow_custom: boolean;
+  step?: number;
+}
+
 export interface Chat {
   id: string;
   title: string;
@@ -26,6 +55,8 @@ interface ChatState {
   activeChatId: string | null;
   socket: WebSocket | null;
   isConnected: boolean;
+  pendingApprovals: Record<string, PendingApproval[]>;
+  pendingQuestions: Record<string, PendingQuestion[]>;
   loadConversations: () => Promise<void>;
   loadConversationDetails: (id: string) => Promise<void>;
   addChat: (title?: string) => Promise<string>;
@@ -37,6 +68,19 @@ interface ChatState {
   connect: () => void;
   disconnect: () => void;
   sendMessage: (content: string) => void;
+  respondToApproval: (
+    sessionId: string,
+    approvalId: string,
+    approved: boolean,
+    rememberForSession?: boolean,
+    reason?: string
+  ) => void;
+  answerQuestion: (
+    sessionId: string,
+    questionId: string,
+    answers: string[],
+    customText?: string
+  ) => void;
   cancelExecution: () => void;
   setBaseDirectory: (path: string | null) => void;
   setIsTyping: (chatId: string, isTyping: boolean) => void;
@@ -49,6 +93,8 @@ export const useChatStore = create<ChatState>((set, get) => ({
   activeChatId: null,
   socket: null,
   isConnected: false,
+  pendingApprovals: {},
+  pendingQuestions: {},
   chatMode: 'multiagent',
   
   loadConversations: async () => {
@@ -276,6 +322,76 @@ export const useChatStore = create<ChatState>((set, get) => ({
         
         const lastMsg = currentChat.messages[currentChat.messages.length - 1];
 
+        if (type === 'approval_required' && content && typeof content === 'object') {
+          const approval: PendingApproval = {
+            approval_id: content.approval_id,
+            session_id: targetChatId,
+            agent_name: agent_name || undefined,
+            tool_name: content.tool_name || 'unknown_tool',
+            tool_input: typeof content.tool_input === 'string' ? content.tool_input : JSON.stringify(content.tool_input ?? ''),
+            risk_level: content.risk_level || 'high',
+            reason: content.reason || 'Tool requires user approval before execution.',
+            preset: content.preset || 'workspace-write',
+            step: data.step,
+          };
+          set((state) => ({
+            pendingApprovals: {
+              ...state.pendingApprovals,
+              [targetChatId]: [
+                ...(state.pendingApprovals[targetChatId] || []).filter(
+                  (a) => a.approval_id !== approval.approval_id
+                ),
+                approval,
+              ],
+            },
+          }));
+          return;
+        }
+
+        if (type === 'user_question' && content && typeof content === 'object') {
+          const rawOptions = Array.isArray(content.options) ? content.options : [];
+          const normalizedOptions: QuestionOption[] = rawOptions
+            .map((opt: any, idx: number) => {
+              if (typeof opt === 'string') {
+                return { id: opt, label: opt, description: null };
+              }
+              if (opt && typeof opt === 'object') {
+                const label = String(opt.label ?? opt.name ?? opt.value ?? opt.id ?? `Option ${idx + 1}`);
+                return {
+                  id: String(opt.id ?? opt.value ?? label),
+                  label,
+                  description: opt.description ? String(opt.description) : null,
+                };
+              }
+              return null;
+            })
+            .filter((o: QuestionOption | null): o is QuestionOption => Boolean(o && o.label));
+
+          const question: PendingQuestion = {
+            question_id: content.question_id,
+            session_id: targetChatId,
+            agent_name: agent_name || undefined,
+            question: String(content.question || 'Please clarify:'),
+            options: normalizedOptions,
+            multi_select: Boolean(content.multi_select),
+            allow_custom: content.allow_custom !== undefined ? Boolean(content.allow_custom) : true,
+            step: data.step,
+          };
+
+          set((state) => ({
+            pendingQuestions: {
+              ...state.pendingQuestions,
+              [targetChatId]: [
+                ...(state.pendingQuestions[targetChatId] || []).filter(
+                  (q) => q.question_id !== question.question_id
+                ),
+                question,
+              ],
+            },
+          }));
+          return;
+        }
+
         if (type === 'agent_error') {
           // Show agent errors as toasts and don't add to chat to avoid clutter
           toast.error(`${agent_name ? agent_name + ': ' : ''}${content}`, {
@@ -294,6 +410,12 @@ export const useChatStore = create<ChatState>((set, get) => ({
         
         if (type === 'error' || type === 'complete') {
             get().setIsTyping(targetChatId, false);
+            set((state) => ({
+              pendingApprovals: {
+                ...state.pendingApprovals,
+                [targetChatId]: [],
+              },
+            }));
             // Optionally, we could still add normal 'error'/complete messages if needed
             // But usually we don't display 'complete' to user unless we want a status update.
             if (type === 'error') {
@@ -394,12 +516,73 @@ export const useChatStore = create<ChatState>((set, get) => ({
     }
   },
 
+  respondToApproval: (sessionId, approvalId, approved, rememberForSession = false, reason) => {
+    const { socket } = get();
+    set((state) => ({
+      pendingApprovals: {
+        ...state.pendingApprovals,
+        [sessionId]: (state.pendingApprovals[sessionId] || []).filter(
+          (a) => a.approval_id !== approvalId
+        ),
+      },
+    }));
+    if (socket && socket.readyState === WebSocket.OPEN) {
+      socket.send(
+        JSON.stringify({
+          action: 'tool_approval',
+          session_id: sessionId,
+          approval_id: approvalId,
+          approved,
+          remember_for_session: rememberForSession,
+          reason,
+        })
+      );
+    } else {
+      toast.error('Cannot send approval: socket not connected.');
+    }
+  },
+
+  answerQuestion: (sessionId, questionId, answers, customText) => {
+    const { socket } = get();
+    set((state) => ({
+      pendingQuestions: {
+        ...state.pendingQuestions,
+        [sessionId]: (state.pendingQuestions[sessionId] || []).filter(
+          (q) => q.question_id !== questionId
+        ),
+      },
+    }));
+    if (socket && socket.readyState === WebSocket.OPEN) {
+      socket.send(
+        JSON.stringify({
+          action: 'answer_question',
+          session_id: sessionId,
+          question_id: questionId,
+          answers,
+          custom_text: customText?.trim() ? customText.trim() : null,
+        })
+      );
+    } else {
+      toast.error('Cannot send answer: socket not connected.');
+    }
+  },
+
   cancelExecution: () => {
     const { socket, activeChatId, setIsTyping } = get();
     if (socket && socket.readyState === WebSocket.OPEN && activeChatId) {
       socket.send(JSON.stringify({
         action: 'cancel',
         session_id: activeChatId
+      }));
+      set((state) => ({
+        pendingApprovals: {
+          ...state.pendingApprovals,
+          [activeChatId]: [],
+        },
+        pendingQuestions: {
+          ...state.pendingQuestions,
+          [activeChatId]: [],
+        },
       }));
       setIsTyping(activeChatId, false);
       toast.success("Cancellation requested...");

@@ -1,5 +1,6 @@
 import asyncio
 import contextvars
+import inspect
 import json
 import os
 import re
@@ -8,6 +9,7 @@ from dataclasses import dataclass, field
 from typing import Any, Awaitable, Callable, Dict, List, Optional, Sequence, Set, Tuple
 
 from langchain.tools import BaseTool
+from langchain_core.runnables import RunnableConfig, ensure_config
 from pydantic import BaseModel
 
 from backend.models.models import (
@@ -30,6 +32,7 @@ READ_ONLY_TOOLS: Set[str] = {
     "list_directory",
     "search_files",
     "read_spill_slice",
+    "ask_user_question",
     "IntermediateAnswer",
     "ddg_search",
     "web_search",
@@ -673,7 +676,12 @@ class GuardedToolWrapper(BaseTool):
             return f"❌ Tool '{self.name}' execution blocked: {reason}"
         return self.inner_tool._run(*args, **kwargs)
 
-    async def _arun(self, *args: Any, **kwargs: Any) -> Any:
+    async def _arun(
+        self,
+        *args: Any,
+        config: Optional[RunnableConfig] = None,
+        **kwargs: Any,
+    ) -> Any:
         ctx = get_tool_guard_context()
         tool_input = kwargs if kwargs else (args[0] if len(args) == 1 else list(args))
         allowed, reason = await authorize_tool_call(self.name, tool_input, ctx)
@@ -682,6 +690,9 @@ class GuardedToolWrapper(BaseTool):
 
         has_custom_arun = type(self.inner_tool)._arun is not BaseTool._arun
         if has_custom_arun:
+            sig = inspect.signature(self.inner_tool._arun)
+            if "config" in sig.parameters:
+                return await self.inner_tool._arun(*args, config=ensure_config(config), **kwargs)
             return await self.inner_tool._arun(*args, **kwargs)
         return await asyncio.to_thread(self.inner_tool._run, *args, **kwargs)
 

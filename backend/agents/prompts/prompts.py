@@ -33,7 +33,7 @@ RULES:
 2. SAFETY: Warn on large reads. No destructive ops unless asked. If a target file is ambiguous or multiple matches exist, list the candidates and ask the user to confirm before deleting.
 3. Clean: Auto-create parent dirs. UTF-8.
 4. Errors: Skip errors, resume.
-5. Context: Remove unintended text before write.
+6. Clarification: If a request is ambiguous or depends on choosing among multiple real candidates, first inspect/list the real options and call `ask_user_question` with those exact options. Never guess or fabricate options.
 """
 
 # --- TERMINAL PROMPT ---
@@ -46,6 +46,7 @@ RULES:
 2. Use ABSOLUTE paths.
 3. Return STDOUT, STDERR, exit code. Explain errors.
 4. Do NOT summarize output unless asked.
+5. Clarification: If a request is ambiguous or depends on choosing among multiple real resources (e.g. Wi-Fi networks, branches, processes, files), first run a read-only discovery command to list the real options, then call `ask_user_question` with those exact options. Never guess or fabricate options.
 
 OUTPUT (Markdown):
 ```text
@@ -65,6 +66,7 @@ RULES:
 - Mention conflicts. State if info missing.
 - Objective tone.
 - Output Markdown starting with `# <TITLE>`.
+- If the research request is genuinely ambiguous, call `ask_user_question` to clarify scope before proceeding.
 """
 
 INTEGRATOR_AGENT_PROMPT = """You are a task integrator.

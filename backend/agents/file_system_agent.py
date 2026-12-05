@@ -26,11 +26,13 @@ import pypandoc
 model = get_agent_llm('FileSystemAgent')
 
 from backend.agents.toolkits.file_system_toolkit import FileSystemToolkit
+from backend.agents.toolkits.interaction_toolkit import InteractionToolkit
 from backend.services.output_spiller import wrap_tools_with_spilling
 from backend.services.tool_guard import wrap_tools_with_guard
 
 toolkit = FileSystemToolkit()
-tools = wrap_tools_with_guard(wrap_tools_with_spilling(toolkit.get_tools()))
+interaction_toolkit = InteractionToolkit()
+tools = wrap_tools_with_guard(wrap_tools_with_spilling(toolkit.get_tools() + interaction_toolkit.get_tools()))
 
 def get_agent():
     model = get_agent_llm('FileSystemAgent')

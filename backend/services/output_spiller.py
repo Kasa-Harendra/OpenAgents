@@ -1,11 +1,13 @@
 import asyncio
 import contextvars
+import inspect
 import os
 import re
 import uuid
 from typing import Any, Dict, List, Optional, Sequence
 
 from langchain.tools import BaseTool
+from langchain_core.runnables import RunnableConfig, ensure_config
 from pydantic import BaseModel, Field
 
 from backend.db.database import OPENAGENTS_DIR
@@ -310,10 +312,19 @@ class SpillingToolWrapper(BaseTool):
         )
         return result.content
 
-    async def _arun(self, *args: Any, **kwargs: Any) -> Any:
+    async def _arun(
+        self,
+        *args: Any,
+        config: Optional[RunnableConfig] = None,
+        **kwargs: Any,
+    ) -> Any:
         has_custom_arun = type(self.inner_tool)._arun is not BaseTool._arun
         if has_custom_arun:
-            raw_output = await self.inner_tool._arun(*args, **kwargs)
+            sig = inspect.signature(self.inner_tool._arun)
+            if "config" in sig.parameters:
+                raw_output = await self.inner_tool._arun(*args, config=ensure_config(config), **kwargs)
+            else:
+                raw_output = await self.inner_tool._arun(*args, **kwargs)
         else:
             raw_output = await asyncio.to_thread(self.inner_tool._run, *args, **kwargs)
         result = spill_output_if_needed(

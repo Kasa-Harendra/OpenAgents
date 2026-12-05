@@ -26,6 +26,10 @@ from backend.services.tool_guard import (
     reset_tool_guard_context,
     set_tool_guard_context,
 )
+from backend.services.interaction_manager import (
+    reset_interaction_context,
+    set_interaction_context,
+)
 from backend.services.harness_logger import get_harness_logger, preview_text, short_id
 
 logger = get_harness_logger("openagents.turn_engine")
@@ -459,6 +463,13 @@ class TurnEngine:
             timeout_seconds=guard_settings.approval_timeout_seconds,
             require_approval_for_destructive_commands=guard_settings.require_approval_for_destructive_commands,
         )
+        interaction_token = set_interaction_context(
+            session_id=self.session_id,
+            turn_id=self.turn_id,
+            step_index=step_index,
+            agent_name=agent_name,
+            callback=self.callback,
+        )
 
         try:
             async for event in agent.astream_events(
@@ -799,6 +810,7 @@ class TurnEngine:
                 prompt_snapshot=snapshot,
             )
         finally:
+            reset_interaction_context(interaction_token)
             reset_tool_guard_context(guard_token)
             reset_spill_context(spill_token)
 

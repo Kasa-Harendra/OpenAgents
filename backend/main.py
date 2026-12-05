@@ -22,6 +22,7 @@ from backend.services.websocket_manager import manager
 from backend.services import conversation_service
 from backend.services import session_event_service
 from backend.services.tool_guard import tool_guard_manager
+from backend.services.interaction_manager import interaction_manager
 from backend.chat_flow import handle_general_chat
 from backend.agent_flow import execute
 from backend.routers.agent_config import router as config_router, init_db
@@ -96,9 +97,22 @@ async def websocket_endpoint(websocket: WebSocket):
                 if msg_data.get("action") == "cancel":
                     session_id = msg_data.get("session_id")
                     tool_guard_manager.cancel_session_approvals(session_id)
+                    interaction_manager.cancel_session_questions(session_id)
                     if session_id in active_tasks:
                         active_tasks[session_id].cancel()
                         await manager.send_json_safe(websocket_message(type="status", content="Execution cancelled by user.", session_id=session_id), websocket)
+                    continue
+
+                if msg_data.get("action") == "answer_question":
+                    question_id = msg_data.get("question_id")
+                    raw_answers = msg_data.get("answers") or []
+                    custom_text = msg_data.get("custom_text")
+                    if question_id:
+                        interaction_manager.resolve_question(
+                            question_id,
+                            answers=raw_answers if isinstance(raw_answers, list) else [str(raw_answers)],
+                            custom_text=custom_text,
+                        )
                     continue
 
                 if msg_data.get("action") == "tool_approval":
@@ -250,6 +264,7 @@ async def websocket_endpoint(websocket: WebSocket):
                         await streaming_callback(websocket_message(type="error", content=turn_error, session_id=session_id))
                     finally:
                         tool_guard_manager.cancel_session_approvals(session_id)
+                        interaction_manager.cancel_session_questions(session_id)
                         await session_event_service.record_event_async(
                             session_id=session_id,
                             turn_id=turn_id,

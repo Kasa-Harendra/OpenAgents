@@ -9,11 +9,13 @@ import { open } from '@tauri-apps/plugin-dialog';
 interface PromptInputProps {
   onSend: (content: string) => void;
   disabled?: boolean;
+  topSlot?: React.ReactNode;
 }
 
 const PromptInput: React.FC<PromptInputProps> = ({ 
   onSend, 
-  disabled = false 
+  disabled = false,
+  topSlot,
 }) => {
   const [input, setInput] = useState('');
   const { activeChatId, chats, setBaseDirectory, chatMode, setChatMode, cancelExecution } = useChatStore();
@@ -85,7 +87,8 @@ const PromptInput: React.FC<PromptInputProps> = ({
 
   return (
     <div className="absolute bottom-8 left-0 right-0 z-[100] px-6 pointer-events-none">
-      <div className="max-w-4xl mx-auto w-full pointer-events-auto">
+      <div className="max-w-4xl mx-auto w-full pointer-events-auto flex flex-col gap-3">
+        {topSlot}
         <form 
           onSubmit={handleSubmit}
           className={cn(

@@ -138,6 +138,16 @@ const SettingsPage: React.FC = () => {
     agent_name: 'Coordinator',
   });
   const [savingCompaction, setSavingCompaction] = useState(false);
+  const [toolGuardSettings, setToolGuardSettings] = useState<{
+    preset: 'read-only' | 'workspace-write' | 'danger-full-access';
+    approval_timeout_seconds: number;
+    require_approval_for_destructive_commands: boolean;
+  }>({
+    preset: 'workspace-write',
+    approval_timeout_seconds: 300,
+    require_approval_for_destructive_commands: true,
+  });
+  const [savingToolGuard, setSavingToolGuard] = useState(false);
 
   // User-created Custom Agents
   const [customAgents, setCustomAgents] = useState<CustomAgent[]>([]);
@@ -457,6 +467,7 @@ const SettingsPage: React.FC = () => {
   useEffect(() => {
     fetchConfigs();
     fetchCompactionSettings();
+    fetchToolGuardSettings();
     fetchPrompts();
     fetchCustomAgents();
     fetchAvailableOptions();
@@ -500,6 +511,44 @@ const SettingsPage: React.FC = () => {
       toast.error('Failed to save context compaction settings');
     } finally {
       setSavingCompaction(false);
+    }
+  };
+
+  const fetchToolGuardSettings = async () => {
+    try {
+      const response = await axios.get(`${BASE_URL}/settings/tool-guard`);
+      if (response.data) {
+        setToolGuardSettings({
+          preset: response.data.preset || 'workspace-write',
+          approval_timeout_seconds: Number(response.data.approval_timeout_seconds || 300),
+          require_approval_for_destructive_commands: Boolean(
+            response.data.require_approval_for_destructive_commands ?? true
+          ),
+        });
+      }
+    } catch (error) {
+      console.error('Failed to fetch tool guard settings:', error);
+    }
+  };
+
+  const handleSaveToolGuardSettings = async (next: {
+    preset: 'read-only' | 'workspace-write' | 'danger-full-access';
+    approval_timeout_seconds: number;
+    require_approval_for_destructive_commands: boolean;
+  }) => {
+    const previous = toolGuardSettings;
+    setToolGuardSettings(next);
+    setSavingToolGuard(true);
+    try {
+      const response = await axios.put(`${BASE_URL}/settings/tool-guard`, next);
+      setToolGuardSettings(response.data);
+      toast.success(`Tool Guard preset set to ${response.data.preset}`);
+    } catch (error) {
+      console.error('Failed to update tool guard settings:', error);
+      setToolGuardSettings(previous);
+      toast.error('Failed to save Tool Guard settings');
+    } finally {
+      setSavingToolGuard(false);
     }
   };
 
@@ -1521,6 +1570,41 @@ const SettingsPage: React.FC = () => {
                     )}
                   />
                 </button>
+              </div>
+            </div>
+
+            {/* Tool Guard & Permissions Settings */}
+            <div className="bg-card border border-border rounded-xl p-6 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+              <div className="space-y-1">
+                <div className="flex items-center gap-2">
+                  <ShieldCheck size={16} className="text-primary" />
+                  <h3 className="text-sm font-semibold text-foreground">Tool Guard &amp; Permissions</h3>
+                </div>
+                <p className="text-xs text-muted-foreground">
+                  {toolGuardSettings.preset === 'read-only'
+                    ? 'Read-only: file reads and searches allowed; all writes, deletes, and commands are blocked.'
+                    : toolGuardSettings.preset === 'danger-full-access'
+                    ? 'Full access: all tools and shell commands execute immediately without approval prompts.'
+                    : 'Workspace write: workspace writes allowed; shell commands, deletes, and external writes require approval.'}
+                </p>
+              </div>
+              <div className="flex items-center gap-3 shrink-0">
+                <select
+                  aria-label="Tool Guard permission preset"
+                  value={toolGuardSettings.preset}
+                  disabled={savingToolGuard}
+                  onChange={(e) =>
+                    handleSaveToolGuardSettings({
+                      ...toolGuardSettings,
+                      preset: e.target.value as 'read-only' | 'workspace-write' | 'danger-full-access',
+                    })
+                  }
+                  className="px-3 py-1.5 text-xs bg-background border border-border rounded-lg focus:outline-none focus:ring-2 focus:ring-primary"
+                >
+                  <option value="read-only">read-only</option>
+                  <option value="workspace-write">workspace-write (Recommended)</option>
+                  <option value="danger-full-access">danger-full-access</option>
+                </select>
               </div>
             </div>
 
@@ -2614,6 +2698,41 @@ const SettingsPage: React.FC = () => {
                   <Save size={14} />
                   <span>{editingCustomAgentId ? 'Update Agent' : 'Create Agent'}</span>
                 </button>
+              </div>
+            </div>
+
+            {/* Tool Guard & Permissions Settings */}
+            <div className="bg-card border border-border rounded-xl p-6 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+              <div className="space-y-1">
+                <div className="flex items-center gap-2">
+                  <ShieldCheck size={16} className="text-primary" />
+                  <h3 className="text-sm font-semibold text-foreground">Tool Guard &amp; Permissions</h3>
+                </div>
+                <p className="text-xs text-muted-foreground">
+                  {toolGuardSettings.preset === 'read-only'
+                    ? 'Read-only: file reads and searches allowed; all writes, deletes, and commands are blocked.'
+                    : toolGuardSettings.preset === 'danger-full-access'
+                    ? 'Full access: all tools and shell commands execute immediately without approval prompts.'
+                    : 'Workspace write: workspace writes allowed; shell commands, deletes, and external writes require approval.'}
+                </p>
+              </div>
+              <div className="flex items-center gap-3 shrink-0">
+                <select
+                  aria-label="Tool Guard permission preset"
+                  value={toolGuardSettings.preset}
+                  disabled={savingToolGuard}
+                  onChange={(e) =>
+                    handleSaveToolGuardSettings({
+                      ...toolGuardSettings,
+                      preset: e.target.value as 'read-only' | 'workspace-write' | 'danger-full-access',
+                    })
+                  }
+                  className="px-3 py-1.5 text-xs bg-background border border-border rounded-lg focus:outline-none focus:ring-2 focus:ring-primary"
+                >
+                  <option value="read-only">read-only</option>
+                  <option value="workspace-write">workspace-write (Recommended)</option>
+                  <option value="danger-full-access">danger-full-access</option>
+                </select>
               </div>
             </div>
           </div>
