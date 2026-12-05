@@ -243,13 +243,29 @@ class DeleteDirectoryTool(BaseTool):
         except Exception as e:
             return f"❌ Error deleting directory: {str(e)}"
 
+DEFAULT_IGNORED_DIRS = {
+    ".git",
+    "node_modules",
+    "venv",
+    ".venv",
+    "__pycache__",
+    "dist",
+    "build",
+    ".next",
+    ".turbo",
+    "target",
+    ".pytest_cache",
+    ".mypy_cache",
+}
+
+
 class SearchFilesSchema(BaseModel):
     pattern: str = Field(..., description="Glob pattern to match.")
     path: str = Field(default=".", description="Root directory to search.")
 
 class SearchFilesTool(BaseTool):
     name: str = "search_files"
-    description: str = "Search for files matching a glob pattern (case-insensitive) within the specified directory and its subdirectories."
+    description: str = "Search for files matching a glob pattern (case-insensitive) within the specified directory and its subdirectories (skips venv, node_modules, .git, __pycache__, dist, build)."
     args_schema: type[BaseModel] = SearchFilesSchema
 
     def _run(self, pattern: str, path: str = ".") -> str:
@@ -262,7 +278,11 @@ class SearchFilesTool(BaseTool):
             exact_matches: List[str] = []
             all_files: List[str] = []
 
-            for root, _dirs, files in os.walk(abs_root):
+            for root, dirs, files in os.walk(abs_root):
+                dirs[:] = sorted(
+                    d for d in dirs
+                    if d not in DEFAULT_IGNORED_DIRS and not d.startswith(".")
+                )
                 for fname in files:
                     full_path = os.path.join(root, fname)
                     all_files.append(full_path)

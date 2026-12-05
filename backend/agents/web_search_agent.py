@@ -14,7 +14,12 @@ import os
 from backend.agents.toolkits.web_search_toolkit import WebSearchToolkit
 from backend.agents.toolkits.interaction_toolkit import InteractionToolkit
 from backend.agents.model_providers.agent_llms import get_agent_llm
-from backend.agents.prompts.prompts import RESEARCH_PROMPT, get_structured_prompt, get_agent_system_prompt
+from backend.agents.prompts.prompts import (
+    RESEARCH_PROMPT,
+    append_clarification_instruction,
+    get_agent_system_prompt,
+    get_structured_prompt,
+)
 from backend.services.output_spiller import wrap_tools_with_spilling
 from backend.services.tool_guard import wrap_tools_with_guard
 
@@ -27,7 +32,9 @@ def get_agent():
     if not model:
         return None
         
-    prompt_str = get_agent_system_prompt('ResearchAgent', RESEARCH_PROMPT)
+    prompt_str = append_clarification_instruction(
+        get_agent_system_prompt('ResearchAgent', RESEARCH_PROMPT)
+    )
     structured_system_prompt = get_structured_prompt(model, prompt_str)
 
     return create_agent(

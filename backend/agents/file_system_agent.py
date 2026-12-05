@@ -18,7 +18,12 @@ if project_root not in sys.path:
 from langchain.tools import tool
 from langchain.agents import create_agent
 from backend.agents.model_providers.agent_llms import get_agent_llm
-from backend.agents.prompts.prompts import FILE_SYSTEM_PROMPT, get_structured_prompt, get_agent_system_prompt
+from backend.agents.prompts.prompts import (
+    FILE_SYSTEM_PROMPT,
+    append_clarification_instruction,
+    get_agent_system_prompt,
+    get_structured_prompt,
+)
 
 # --- Markdown conversion tool imports ---
 import pypandoc
@@ -39,7 +44,9 @@ def get_agent():
     if not model:
         return None
     
-    prompt_str = get_agent_system_prompt('FileSystemAgent', FILE_SYSTEM_PROMPT)
+    prompt_str = append_clarification_instruction(
+        get_agent_system_prompt('FileSystemAgent', FILE_SYSTEM_PROMPT)
+    )
     structured_system_prompt = get_structured_prompt(model, prompt_str)
     
     return create_agent(

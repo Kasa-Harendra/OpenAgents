@@ -91,8 +91,22 @@ class OrchestratorAgent:
             "NEVER specify exact shell commands, flags, or OS-specific syntax. "
             "TerminalAgent itself determines the right command for the host OS."
         )
+        clarification_rule = (
+            "When a request asks the user to choose among discovered items (e.g. files, branches, networks) "
+            "or requires user clarification before proceeding, keep discovery, calling `ask_user_question`, "
+            "and the follow-up action in a single subtask for the appropriate agent (FileSystemAgent, TerminalAgent, or ResearchAgent) "
+            "so it pauses mid-execution to collect the user's selection."
+        )
+        consolidation_rule = (
+            "Prefer the MINIMUM number of subtasks: if a single agent has all the capabilities needed "
+            "to complete the user's request, emit ONE consolidated subtask for that agent instead of splitting into redundant micro-steps."
+        )
         if "TerminalAgent tasks MUST describe" not in base_prompt:
             base_prompt = f"{base_prompt.rstrip()}\n- {terminal_rule}\n"
+        if "ask_user_question" not in base_prompt:
+            base_prompt = f"{base_prompt.rstrip()}\n- {clarification_rule}\n"
+        if "MINIMUM number of subtasks" not in base_prompt:
+            base_prompt = f"{base_prompt.rstrip()}\n- {consolidation_rule}\n"
         return base_prompt.format(agent_registry_str=self._format_agent_registry())
 
     def decompose_task(self, user_prompt: str, base_directory:str, history: List[Dict] = []) -> Any:

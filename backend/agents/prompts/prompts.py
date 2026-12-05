@@ -150,3 +150,31 @@ def get_agent_system_prompt(agent_name: str, fallback_prompt: str) -> str:
         db.close()
     
     return fallback_prompt
+
+
+CLARIFICATION_INSTRUCTION = (
+    "INTERACTIVE CLARIFICATION (`ask_user_question`):\n"
+    "- You have access to the `ask_user_question(question, options, multi_select, allow_custom)` tool.\n"
+    "- Whenever the user asks you to let them choose, or when a request is ambiguous among multiple real candidates "
+    "(e.g., files, git branches, Wi-Fi networks, accounts), FIRST run a read-only discovery tool to list the real candidates, "
+    "THEN call `ask_user_question` passing those candidates in `options` (each as `{\"label\": \"...\", \"description\": \"...\"}`).\n"
+    "- Set `multi_select=true` whenever multiple selections are allowed; otherwise `multi_select=false`.\n"
+    "- NEVER just list options in plain text and ask the user to type a reply when `ask_user_question` can present selectable choices."
+)
+
+
+EXECUTION_SCOPE_INSTRUCTION = (
+    "EXECUTION SCOPE:\n"
+    "- Stay strictly focused on the exact task requested. Stop immediately once the requested outcome is achieved; "
+    "do NOT perform extra unrequested inspections, edits, or follow-up tool calls."
+)
+
+
+def append_clarification_instruction(prompt_str: str) -> str:
+    """Ensure runtime prompts always include ask_user_question and scope guidance even when loaded from SQLite."""
+    out = prompt_str.rstrip()
+    if "ask_user_question" not in out:
+        out = f"{out}\n\n{CLARIFICATION_INSTRUCTION}"
+    if "EXECUTION SCOPE:" not in out:
+        out = f"{out}\n\n{EXECUTION_SCOPE_INSTRUCTION}"
+    return out

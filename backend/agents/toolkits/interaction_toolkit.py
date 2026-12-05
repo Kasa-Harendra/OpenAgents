@@ -10,6 +10,16 @@ from backend.services.interaction_manager import (
 )
 
 
+class QuestionOptionInput(BaseModel):
+    """A single selectable choice presented to the user."""
+
+    label: str = Field(..., description="Short display label for this choice.")
+    description: Optional[str] = Field(
+        default=None,
+        description="Optional short detail about this choice (e.g. file size, path, signal strength).",
+    )
+
+
 class AskUserQuestionInput(BaseModel):
     """Schema for asking the user a clarifying question mid-execution."""
 
@@ -17,12 +27,9 @@ class AskUserQuestionInput(BaseModel):
         ...,
         description="Clear, concise question to ask the user.",
     )
-    options: Optional[List[Union[str, Dict[str, Any]]]] = Field(
+    options: Optional[List[QuestionOptionInput]] = Field(
         default=None,
-        description=(
-            "Optional list of concrete choices discovered from the environment. "
-            "Each item can be a string or an object with 'label' and optional 'description'."
-        ),
+        description="Concrete choices discovered from the environment.",
     )
     multi_select: bool = Field(
         default=False,
@@ -37,7 +44,7 @@ class AskUserQuestionInput(BaseModel):
 @tool("ask_user_question", args_schema=AskUserQuestionInput)
 async def ask_user_question(
     question: str,
-    options: Optional[List[Union[str, Dict[str, Any]]]] = None,
+    options: Optional[List[Union[QuestionOptionInput, str, Dict[str, Any]]]] = None,
     multi_select: bool = False,
     allow_custom: bool = True,
 ) -> str:
@@ -57,6 +64,13 @@ async def ask_user_question(
             }
         )
 
+    serialized_options: Optional[List[Union[str, Dict[str, Any]]]] = None
+    if options:
+        serialized_options = [
+            opt.model_dump() if isinstance(opt, BaseModel) else opt
+            for opt in options
+        ]
+
     manager = ctx.manager or interaction_manager
     result = await manager.ask_question(
         session_id=ctx.session_id,
@@ -64,7 +78,7 @@ async def ask_user_question(
         step_index=ctx.step_index,
         agent_name=ctx.agent_name,
         question=question,
-        options=options,
+        options=serialized_options,
         multi_select=multi_select,
         allow_custom=allow_custom,
         callback=ctx.callback,

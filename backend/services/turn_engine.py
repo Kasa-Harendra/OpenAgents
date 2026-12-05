@@ -27,6 +27,7 @@ from backend.services.tool_guard import (
     set_tool_guard_context,
 )
 from backend.services.interaction_manager import (
+    interaction_manager,
     reset_interaction_context,
     set_interaction_context,
 )
@@ -392,7 +393,7 @@ class TurnEngine:
         history: Optional[List[Dict[str, Any]]] = None,
         system_prompt: Optional[str] = None,
         prompt_sections: Optional[Dict[str, Any]] = None,
-        recursion_limit: int = 100,
+        recursion_limit: int = 25,
         compacted_state: Optional[str] = None,
     ) -> StepResult:
         """
@@ -403,12 +404,36 @@ class TurnEngine:
         """
         agent_name = getattr(agent, "name", None) or "Agent"
         effective_compacted = compacted_state if compacted_state is not None else self.compacted_state
-        effective_prompt = (
-            f"{effective_compacted}\n\n{prompt}"
-            if effective_compacted and effective_compacted not in prompt
-            else prompt
-        )
+        prompt_parts: List[str] = []
+        if self.base_directory and self.base_directory not in prompt:
+            prompt_parts.append(
+                f"ACTIVE WORKSPACE DIRECTORY: {self.base_directory}\n"
+                "Always use this directory as the current folder/workspace unless another path is explicitly specified. "
+                "Do NOT ask the user which base directory to use."
+            )
+        if effective_compacted and effective_compacted not in prompt:
+            prompt_parts.append(effective_compacted)
+        turn_answers = interaction_manager.get_turn_answers(self.turn_id)
+        if turn_answers:
+            qa_lines = []
+            for qa in turn_answers:
+                ans_parts = []
+                if qa.get("answers"):
+                    ans_parts.append(f"Selected: {', '.join(str(a) for a in qa['answers'])}")
+                if qa.get("custom_text"):
+                    ans_parts.append(f"Custom: {qa['custom_text']}")
+                ans_str = "; ".join(ans_parts) if ans_parts else "No selection"
+                qa_lines.append(f"- Q: {qa.get('question')} -> {ans_str}")
+            prompt_parts.append(
+                "USER ANSWERS ALREADY PROVIDED IN THIS TURN (DO NOT ASK THESE AGAIN; USE THEM DIRECTLY):\n"
+                + "\n".join(qa_lines)
+            )
+        prompt_parts.append(prompt)
+        effective_prompt = "\n\n".join(prompt_parts)
+
         snapshot_sections = dict(prompt_sections) if prompt_sections else {}
+        if self.base_directory:
+            snapshot_sections["base_directory"] = self.base_directory
         if effective_compacted:
             snapshot_sections["compacted"] = True
             snapshot_sections["compacted_chars"] = len(effective_compacted)
@@ -722,15 +747,14 @@ class TurnEngine:
 
         except ToolAdmissionRejectedError as exc:
             error_str = str(exc)
-            logger.info(
-                "[session=%s step=%s] STEP END      | agent=%s | status=%s | verdict=%s | tools=%d | response_chars=%d",
+            logger.warning(
+                "[session=%s step=%s] STEP END      | agent=%s | status=failed | verdict=Error | tools=%d | response_chars=%d | error=%s",
                 short_id(self.session_id),
                 step_index,
                 agent_name,
-                step_status,
-                verdict,
                 len(tool_records),
                 len(response_text),
+                preview_text(error_str, 160),
             )
             await self._record_event(
                 SessionEventType.STEP_END,
@@ -767,15 +791,14 @@ class TurnEngine:
         except Exception as exc:
             error_str = str(exc)
             config_err = is_agent_config_error(error_str)
-            logger.info(
-                "[session=%s step=%s] STEP END      | agent=%s | status=%s | verdict=%s | tools=%d | response_chars=%d",
+            logger.error(
+                "[session=%s step=%s] STEP END      | agent=%s | status=failed | verdict=Error | tools=%d | response_chars=%d | error=%s",
                 short_id(self.session_id),
                 step_index,
                 agent_name,
-                step_status,
-                verdict,
                 len(tool_records),
                 len(response_text),
+                preview_text(error_str, 160),
             )
             await self._record_event(
                 SessionEventType.STEP_END,
@@ -834,6 +857,7 @@ class TurnEngine:
         step_results: List[StepResult] = []
         active_history = list(history) if history is not None else None
 
+        active_prompt = prompt
         for attempt in range(limit):
             if start_step_index is not None and attempt == 0:
                 step_idx = start_step_index
@@ -856,7 +880,7 @@ class TurnEngine:
 
             step_result = await self.execute_step(
                 agent=agent,
-                prompt=prompt,
+                prompt=active_prompt,
                 step_index=step_idx,
                 context=context,
                 history=active_history,
@@ -874,18 +898,26 @@ class TurnEngine:
                         "response": step_result.response,
                     }
                 )
-                await self._emit_ws(
-                    websocket_message(
-                        type="agent_response",
-                        agent_name=agent_name,
-                        content=step_result.response,
-                        step=step_idx,
+                if step_result.response and step_result.response.strip():
+                    await self._emit_ws(
+                        websocket_message(
+                            type="agent_response",
+                            agent_name=agent_name,
+                            content=step_result.response,
+                            step=step_idx,
+                        )
                     )
-                )
                 return True, step_results
 
             if not step_result.should_continue:
                 return False, step_results
+
+            if step_result.response:
+                active_prompt = (
+                    f"{prompt}\n\n"
+                    f"PREVIOUS ATTEMPT OUTPUT (incomplete—finish remaining work without repeating answered questions):\n"
+                    f"{step_result.response}"
+                )
 
         return False, step_results
 
@@ -1017,14 +1049,11 @@ class TurnEngine:
                     )
 
             logger.info(
-                "[session=%s step=%s] STEP END      | agent=%s | status=%s | verdict=%s | tools=%d | response_chars=%d",
+                "[session=%s step=%s] STEP END      | agent=%s | status=completed | verdict=Proceed | tools=0 | response_chars=%d",
                 short_id(self.session_id),
-                step_index,
+                idx,
                 agent_name,
-                step_status,
-                verdict,
-                len(tool_records),
-                len(response_text),
+                len(response_content),
             )
             await self._record_event(
                 SessionEventType.STEP_END,
@@ -1053,15 +1082,13 @@ class TurnEngine:
             )
         except Exception as exc:
             error_msg = f"Chat error: {str(exc)}"
-            logger.info(
-                "[session=%s step=%s] STEP END      | agent=%s | status=%s | verdict=%s | tools=%d | response_chars=%d",
+            logger.error(
+                "[session=%s step=%s] STEP END      | agent=%s | status=failed | verdict=Error | tools=0 | response_chars=%d | error=%s",
                 short_id(self.session_id),
-                step_index,
+                idx,
                 agent_name,
-                step_status,
-                verdict,
-                len(tool_records),
-                len(response_text),
+                len(response_content),
+                preview_text(error_msg, 160),
             )
             await self._record_event(
                 SessionEventType.STEP_END,

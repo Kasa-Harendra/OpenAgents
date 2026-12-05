@@ -265,6 +265,7 @@ async def websocket_endpoint(websocket: WebSocket):
                     finally:
                         tool_guard_manager.cancel_session_approvals(session_id)
                         interaction_manager.cancel_session_questions(session_id)
+                        interaction_manager.clear_turn_answers(turn_id)
                         await session_event_service.record_event_async(
                             session_id=session_id,
                             turn_id=turn_id,

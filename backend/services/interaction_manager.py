@@ -80,6 +80,16 @@ class InteractionManager:
 
     def __init__(self) -> None:
         self._pending: Dict[str, PendingQuestion] = {}
+        self._turn_answers: Dict[str, List[Dict[str, Any]]] = {}
+
+    def get_turn_answers(self, turn_id: Optional[str]) -> List[Dict[str, Any]]:
+        if not turn_id:
+            return []
+        return list(self._turn_answers.get(turn_id, []))
+
+    def clear_turn_answers(self, turn_id: Optional[str]) -> None:
+        if turn_id:
+            self._turn_answers.pop(turn_id, None)
 
     def get_pending(self, question_id: str) -> Optional[PendingQuestion]:
         return self._pending.get(question_id)
@@ -186,6 +196,15 @@ class InteractionManager:
                     "custom_text": None,
                     "message": f"User did not answer within {timeout_seconds}s.",
                 }
+
+            if turn_id:
+                self._turn_answers.setdefault(turn_id, []).append(
+                    {
+                        "question": question,
+                        "answers": result.get("answers", []),
+                        "custom_text": result.get("custom_text"),
+                    }
+                )
 
             await session_event_service.record_event_async(
                 session_id=session_id,
