@@ -87,6 +87,18 @@ class ContextCompactionSettings(BaseModel):
     llm_compaction_enabled: bool = False
     agent_name: str = "Coordinator"
 
+
+class PermissionPreset(str, Enum):
+    READ_ONLY = "read-only"
+    WORKSPACE_WRITE = "workspace-write"
+    DANGER_FULL_ACCESS = "danger-full-access"
+
+
+class ToolGuardSettings(BaseModel):
+    preset: PermissionPreset = PermissionPreset.WORKSPACE_WRITE
+    approval_timeout_seconds: int = 300
+    require_approval_for_destructive_commands: bool = True
+
 # Pydantic Models
 class agent_config_base(BaseModel):
     llm_provider: str

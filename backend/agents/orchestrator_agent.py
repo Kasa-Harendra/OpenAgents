@@ -86,6 +86,13 @@ class OrchestratorAgent:
     def _create_system_prompt(self) -> str:
         """Create the system prompt for task decomposition"""
         base_prompt = get_agent_system_prompt("Coordinator", ORCHESTRATOR_PROMPT_BASE)
+        terminal_rule = (
+            "TerminalAgent tasks MUST describe ONLY the goal/outcome to achieve, "
+            "NEVER specify exact shell commands, flags, or OS-specific syntax. "
+            "TerminalAgent itself determines the right command for the host OS."
+        )
+        if "TerminalAgent tasks MUST describe" not in base_prompt:
+            base_prompt = f"{base_prompt.rstrip()}\n- {terminal_rule}\n"
         return base_prompt.format(agent_registry_str=self._format_agent_registry())
 
     def decompose_task(self, user_prompt: str, base_directory:str, history: List[Dict] = []) -> Any:

@@ -15,9 +15,10 @@ from backend.agents.toolkits.web_search_toolkit import WebSearchToolkit
 from backend.agents.model_providers.agent_llms import get_agent_llm
 from backend.agents.prompts.prompts import RESEARCH_PROMPT, get_structured_prompt, get_agent_system_prompt
 from backend.services.output_spiller import wrap_tools_with_spilling
+from backend.services.tool_guard import wrap_tools_with_guard
 
 toolkit = WebSearchToolkit()
-tools = wrap_tools_with_spilling(toolkit.get_tools())
+tools = wrap_tools_with_guard(wrap_tools_with_spilling(toolkit.get_tools()))
 
 def get_agent():
     model = get_agent_llm('ResearchAgent')

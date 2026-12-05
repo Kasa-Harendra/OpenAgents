@@ -1,4 +1,6 @@
 import os
+import re
+import fnmatch
 import shutil
 import pathlib
 from datetime import datetime
@@ -247,18 +249,52 @@ class SearchFilesSchema(BaseModel):
 
 class SearchFilesTool(BaseTool):
     name: str = "search_files"
-    description: str = "Search for files matching a glob pattern within the specified directory and its subdirectories."
+    description: str = "Search for files matching a glob pattern (case-insensitive) within the specified directory and its subdirectories."
     args_schema: type[BaseModel] = SearchFilesSchema
 
     def _run(self, pattern: str, path: str = ".") -> str:
         try:
-            found = list(pathlib.Path(path).rglob(pattern))
-            if not found:
-                return f"🔍 No files found matching '{pattern}' in {path}"
-            results = [f"✅ Found {len(found)} results:"]
-            for f in found:
-                results.append(f"- {f}")
-            return "\n".join(results)
+            abs_root = os.path.abspath(os.path.expanduser(path))
+            if not os.path.exists(abs_root):
+                return f"❌ Path does not exist: {path}"
+
+            pattern_lower = pattern.strip().lower()
+            exact_matches: List[str] = []
+            all_files: List[str] = []
+
+            for root, _dirs, files in os.walk(abs_root):
+                for fname in files:
+                    full_path = os.path.join(root, fname)
+                    all_files.append(full_path)
+                    if fnmatch.fnmatch(fname.lower(), pattern_lower) or fnmatch.fnmatch(full_path.lower(), pattern_lower):
+                        exact_matches.append(full_path)
+
+            if exact_matches:
+                results = [f"✅ Found {len(exact_matches)} results:"]
+                for f in sorted(exact_matches):
+                    results.append(f"- {f}")
+                return "\n".join(results)
+
+            # Token-based fuzzy fallback (e.g. "*COI exam Answers*" vs "COI_Exam_Answers.pdf")
+            tokens = [t for t in re.split(r"[^a-z0-9]+", pattern_lower) if t]
+            if tokens:
+                fuzzy_matches = [
+                    f for f in all_files
+                    if all(tok in os.path.basename(f).lower() for tok in tokens)
+                ]
+                if fuzzy_matches:
+                    results = [f"✅ Found {len(fuzzy_matches)} close match(es) for '{pattern}':"]
+                    for f in sorted(fuzzy_matches):
+                        results.append(f"- {f}")
+                    return "\n".join(results)
+
+            preview = "\n".join(f"- {f}" for f in sorted(all_files)[:25])
+            if preview:
+                return (
+                    f"🔍 No files found matching '{pattern}' in {path}.\n"
+                    f"Available files in {path} (showing up to 25 of {len(all_files)}):\n{preview}"
+                )
+            return f"🔍 No files found matching '{pattern}' in {path} (directory is empty)."
         except Exception as e:
             return f"❌ Error searching files: {str(e)}"
 

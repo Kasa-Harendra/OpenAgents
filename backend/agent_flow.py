@@ -12,6 +12,9 @@ if project_root not in sys.path:
 from backend.models.models import websocket_message, SessionEventType
 from backend.services import session_event_service
 from backend.services.turn_engine import TurnEngine, is_agent_config_error
+from backend.services.harness_logger import get_harness_logger, preview_text, short_id
+
+logger = get_harness_logger("openagents.orchestrator")
 from langgraph.graph.state import CompiledStateGraph
 from langgraph.graph import StateGraph, START, END
 from langchain.agents.middleware.types import (AgentState, _InputAgentState, _OutputAgentState)
@@ -136,6 +139,7 @@ def _get_or_create_turn_engine(
         turn_id=state.get("turn_id"),
         callback=configurable.get("callback"),
         evaluator=_evaluate_response,
+        base_directory=state.get("base_directory"),
     )
 
 
@@ -188,12 +192,21 @@ async def decompose_task_node(state: OpenAgentsState, config: RunnableConfig) ->
     if callback:
         await callback(websocket_message(type="status", content="Decomposing task..."))
         
-    print(f"DEBUG: calling decompose_task with prompt: {prompt}")
+    logger.info(
+        "[session=%s step=0] DECOMPOSE START | prompt=%s",
+        short_id(session_id),
+        preview_text(prompt, 100),
+    )
     try:
         from backend.agents.orchestrator_agent import orchestrator
         loop = asyncio.get_running_loop()
         tasks = await loop.run_in_executor(None, orchestrator.decompose_task, prompt, base_directory, orchestrator_history)
-        print(f"DEBUG: decomposed tasks: {tasks}")
+        logger.info(
+            "[session=%s step=0] DECOMPOSE END   | subtasks=%d | agents=%s",
+            short_id(session_id),
+            len(tasks),
+            [t.get("agent") for t in tasks],
+        )
 
         await session_event_service.record_event_async(
             session_id=session_id,
@@ -251,7 +264,15 @@ async def execute_subtask_node(state: OpenAgentsState, config: RunnableConfig) -
     sub_task = task.get("subtask")
     step_index = turn_engine.next_step_index()
     
-    print(f"DEBUG: processing task for agent: {agent_name}")
+    logger.info(
+        "[session=%s step=%s] SUBTASK %d/%d  | agent=%s | subtask=%s",
+        short_id(session_id),
+        step_index,
+        current_index + 1,
+        len(tasks),
+        agent_name,
+        preview_text(sub_task, 100),
+    )
     
     # Check if agent is configured
     from backend.agents.model_providers.agent_llms import get_agent_llm
@@ -528,6 +549,7 @@ async def execute(
         turn_id=turn_id,
         callback=callback,
         evaluator=_evaluate_response,
+        base_directory=base_directory,
     )
     if manage_turn:
         await turn_engine.start_turn(

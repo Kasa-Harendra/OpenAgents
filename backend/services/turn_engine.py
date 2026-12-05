@@ -20,6 +20,15 @@ from backend.services.output_spiller import (
     set_spill_context,
     spill_output_if_needed,
 )
+from backend.services.tool_guard import (
+    get_tool_guard_context,
+    load_tool_guard_settings,
+    reset_tool_guard_context,
+    set_tool_guard_context,
+)
+from backend.services.harness_logger import get_harness_logger, preview_text, short_id
+
+logger = get_harness_logger("openagents.turn_engine")
 
 
 # --- Exceptions ---
@@ -174,6 +183,8 @@ class TurnEngine:
         spill_threshold: int = DEFAULT_SPILL_THRESHOLD,
         compactor: Optional[ContextCompactor] = None,
         compacted_state: Optional[str] = None,
+        permission_preset: Optional[str] = None,
+        base_directory: Optional[str] = None,
     ):
         self.session_id = session_id
         self.turn_id = turn_id or str(uuid.uuid4())
@@ -186,6 +197,8 @@ class TurnEngine:
         self.spill_threshold = spill_threshold
         self.compactor = compactor or create_configured_compactor()
         self.compacted_state = compacted_state or ""
+        self.permission_preset = permission_preset
+        self.base_directory = base_directory
 
     def next_step_index(self) -> int:
         self._step_counter += 1
@@ -223,6 +236,12 @@ class TurnEngine:
         if metadata:
             payload.update(metadata)
         await self._record_event(SessionEventType.TURN_START, payload=payload)
+        logger.info(
+            "[session=%s] TURN START    | turn_id=%s | prompt=%s",
+            short_id(self.session_id),
+            short_id(self.turn_id),
+            preview_text(prompt, 100),
+        )
         return self.turn_id
 
     async def end_turn(
@@ -232,6 +251,13 @@ class TurnEngine:
         error: Optional[str] = None,
     ) -> None:
         """Record turn/end event."""
+        logger.info(
+            "[session=%s] TURN END      | turn_id=%s | status=%s%s",
+            short_id(self.session_id),
+            short_id(self.turn_id),
+            status,
+            f" | error={preview_text(error, 100)}" if error else "",
+        )
         await self._record_event(
             SessionEventType.TURN_END,
             payload={
@@ -402,6 +428,14 @@ class TurnEngine:
                 "prompt_snapshot": snapshot.model_dump(),
             },
         )
+        logger.info(
+            "[session=%s step=%s] STEP START    | agent=%s | preset=%s | prompt=%s",
+            short_id(self.session_id),
+            step_index,
+            agent_name,
+            self.permission_preset or "configured",
+            preview_text(prompt, 100),
+        )
 
         response_text = ""
         tool_records: List[ToolCallRecord] = []
@@ -412,6 +446,18 @@ class TurnEngine:
             step_index=step_index,
             agent_name=agent_name,
             threshold=self.spill_threshold,
+        )
+        guard_settings = load_tool_guard_settings()
+        guard_token = set_tool_guard_context(
+            session_id=self.session_id,
+            turn_id=self.turn_id,
+            step_index=step_index,
+            agent_name=agent_name,
+            preset=self.permission_preset or guard_settings.preset,
+            base_directory=self.base_directory,
+            callback=self.callback,
+            timeout_seconds=guard_settings.approval_timeout_seconds,
+            require_approval_for_destructive_commands=guard_settings.require_approval_for_destructive_commands,
         )
 
         try:
@@ -458,13 +504,17 @@ class TurnEngine:
                     run_id = str(event.get("run_id") or f"{tool_name}:{len(tool_records)}")
                     tool_input = event.get("data", {}).get("input", "")
 
-                    allowed, reason = await self.admit_tool(
-                        tool_name=tool_name,
-                        tool_input=tool_input,
-                        step_index=step_index,
-                        agent_name=agent_name,
-                        context={"prompt": prompt},
-                    )
+                    if self.tool_guard is not None:
+                        allowed, reason = await self.admit_tool(
+                            tool_name=tool_name,
+                            tool_input=tool_input,
+                            step_index=step_index,
+                            agent_name=agent_name,
+                            context={"prompt": prompt},
+                        )
+                    else:
+                        allowed, reason = True, None
+
                     record = ToolCallRecord(
                         tool_name=tool_name,
                         tool_input=str(tool_input)[:1000],
@@ -478,6 +528,14 @@ class TurnEngine:
                     if not allowed:
                         raise ToolAdmissionRejectedError(tool_name, reason)
 
+                    logger.info(
+                        "[session=%s step=%s] TOOL START    | agent=%s | tool=%s | input=%s",
+                        short_id(self.session_id),
+                        step_index,
+                        agent_name,
+                        tool_name,
+                        preview_text(tool_input, 100),
+                    )
                     await self._record_event(
                         SessionEventType.TOOL_EXECUTION_START,
                         step_index=step_index,
@@ -545,6 +603,15 @@ class TurnEngine:
                             },
                         )
 
+                    logger.info(
+                        "[session=%s step=%s] TOOL END      | agent=%s | tool=%s | output_chars=%d | spilled=%s",
+                        short_id(self.session_id),
+                        step_index,
+                        agent_name,
+                        tool_name,
+                        len(output_str),
+                        spill_rec is not None,
+                    )
                     await self._record_event(
                         SessionEventType.TOOL_EXECUTION_END,
                         step_index=step_index,
@@ -575,6 +642,15 @@ class TurnEngine:
                         active_tools[run_id].status = "error"
                         active_tools[run_id].error = error_str
 
+                    logger.info(
+                        "[session=%s step=%s] TOOL END      | agent=%s | tool=%s | output_chars=%d | spilled=%s",
+                        short_id(self.session_id),
+                        step_index,
+                        agent_name,
+                        tool_name,
+                        len(output_str),
+                        spill_rec is not None,
+                    )
                     await self._record_event(
                         SessionEventType.TOOL_EXECUTION_END,
                         step_index=step_index,
@@ -598,6 +674,16 @@ class TurnEngine:
             step_status = "completed" if passed else "redo"
             should_continue = not passed
 
+            logger.info(
+                "[session=%s step=%s] STEP END      | agent=%s | status=%s | verdict=%s | tools=%d | response_chars=%d",
+                short_id(self.session_id),
+                step_index,
+                agent_name,
+                step_status,
+                verdict,
+                len(tool_records),
+                len(response_text),
+            )
             await self._record_event(
                 SessionEventType.STEP_END,
                 step_index=step_index,
@@ -625,6 +711,16 @@ class TurnEngine:
 
         except ToolAdmissionRejectedError as exc:
             error_str = str(exc)
+            logger.info(
+                "[session=%s step=%s] STEP END      | agent=%s | status=%s | verdict=%s | tools=%d | response_chars=%d",
+                short_id(self.session_id),
+                step_index,
+                agent_name,
+                step_status,
+                verdict,
+                len(tool_records),
+                len(response_text),
+            )
             await self._record_event(
                 SessionEventType.STEP_END,
                 step_index=step_index,
@@ -660,6 +756,16 @@ class TurnEngine:
         except Exception as exc:
             error_str = str(exc)
             config_err = is_agent_config_error(error_str)
+            logger.info(
+                "[session=%s step=%s] STEP END      | agent=%s | status=%s | verdict=%s | tools=%d | response_chars=%d",
+                short_id(self.session_id),
+                step_index,
+                agent_name,
+                step_status,
+                verdict,
+                len(tool_records),
+                len(response_text),
+            )
             await self._record_event(
                 SessionEventType.STEP_END,
                 step_index=step_index,
@@ -693,6 +799,7 @@ class TurnEngine:
                 prompt_snapshot=snapshot,
             )
         finally:
+            reset_tool_guard_context(guard_token)
             reset_spill_context(spill_token)
 
     async def run_agent_steps(
@@ -897,6 +1004,16 @@ class TurnEngine:
                         )
                     )
 
+            logger.info(
+                "[session=%s step=%s] STEP END      | agent=%s | status=%s | verdict=%s | tools=%d | response_chars=%d",
+                short_id(self.session_id),
+                step_index,
+                agent_name,
+                step_status,
+                verdict,
+                len(tool_records),
+                len(response_text),
+            )
             await self._record_event(
                 SessionEventType.STEP_END,
                 step_index=idx,
@@ -924,6 +1041,16 @@ class TurnEngine:
             )
         except Exception as exc:
             error_msg = f"Chat error: {str(exc)}"
+            logger.info(
+                "[session=%s step=%s] STEP END      | agent=%s | status=%s | verdict=%s | tools=%d | response_chars=%d",
+                short_id(self.session_id),
+                step_index,
+                agent_name,
+                step_status,
+                verdict,
+                len(tool_records),
+                len(response_text),
+            )
             await self._record_event(
                 SessionEventType.STEP_END,
                 step_index=idx,

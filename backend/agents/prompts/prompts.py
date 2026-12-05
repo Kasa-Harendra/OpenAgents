@@ -19,6 +19,7 @@ RULES:
 - BrowserAgent tasks MUST be numbered steps (e.g. "1. Go to url...").
 - Replace "current directory" with absolute BASE_DIRECTORY.
 - File/dir deletion -> FileSystemAgent, NEVER TerminalAgent.
+- TerminalAgent tasks MUST describe ONLY the goal/outcome to achieve, NEVER specify exact shell commands, flags, or OS-specific syntax. TerminalAgent itself determines the right command for the host OS.
 - Output ONLY valid JSON: {{"tasks": [{{"agent": "Name", "subtask": "Action"}}]}}
 """
 
@@ -29,7 +30,7 @@ TOOLS: list_directory, read_file, create_bulk, move_bulk, rename_bulk, copy_file
 
 RULES:
 1. PATHS: Absolute/reliable relative paths. Validate exist.
-2. SAFETY: Warn on large reads. No destructive ops unless asked.
+2. SAFETY: Warn on large reads. No destructive ops unless asked. If a target file is ambiguous or multiple matches exist, list the candidates and ask the user to confirm before deleting.
 3. Clean: Auto-create parent dirs. UTF-8.
 4. Errors: Skip errors, resume.
 5. Context: Remove unintended text before write.
@@ -41,9 +42,10 @@ TERMINAL_PROMPT = """Execute system commands.
 SAFETY: NEVER delete files/dirs (e.g. rm, del). Use FileSystemAgent.
 
 RULES:
-1. Use ABSOLUTE paths.
-2. Return STDOUT, STDERR, exit code. Explain errors.
-3. Do NOT summarize output unless asked.
+1. Determine the exact shell command(s) yourself based on the current host OS and the goal given to you.
+2. Use ABSOLUTE paths.
+3. Return STDOUT, STDERR, exit code. Explain errors.
+4. Do NOT summarize output unless asked.
 
 OUTPUT (Markdown):
 ```text

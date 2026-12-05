@@ -27,9 +27,10 @@ model = get_agent_llm('FileSystemAgent')
 
 from backend.agents.toolkits.file_system_toolkit import FileSystemToolkit
 from backend.services.output_spiller import wrap_tools_with_spilling
+from backend.services.tool_guard import wrap_tools_with_guard
 
 toolkit = FileSystemToolkit()
-tools = wrap_tools_with_spilling(toolkit.get_tools())
+tools = wrap_tools_with_guard(wrap_tools_with_spilling(toolkit.get_tools()))
 
 def get_agent():
     model = get_agent_llm('FileSystemAgent')

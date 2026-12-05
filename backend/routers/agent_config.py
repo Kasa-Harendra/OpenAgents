@@ -10,7 +10,7 @@ from backend.db.database import engine, Base, get_db
 from backend.models.models import (
     AgentConfig, agent_config_create, agent_config_response, websocket_message,
     MCPServer, mcp_server_create, mcp_server_response, AgentPrompt, agent_prompt_create, agent_prompt_response,
-    AppSetting, ContextCompactionSettings,
+    AppSetting, ContextCompactionSettings, ToolGuardSettings, PermissionPreset,
 )
 from backend.agents.prompts.prompts import (
     ORCHESTRATOR_PROMPT_BASE, FILE_SYSTEM_PROMPT, TERMINAL_PROMPT,
@@ -224,3 +224,42 @@ def update_compaction_settings(
     db.commit()
     db.refresh(row)
     return ContextCompactionSettings(**row.value)
+
+
+TOOL_GUARD_SETTINGS_KEY = "tool_guard"
+
+
+def get_tool_guard_settings(db: Session) -> ToolGuardSettings:
+    """Load persisted ToolGuardSettings, returning defaults if unset."""
+    row = db.query(AppSetting).filter(AppSetting.key == TOOL_GUARD_SETTINGS_KEY).first()
+    if not row or not isinstance(row.value, dict):
+        return ToolGuardSettings()
+    return ToolGuardSettings(
+        preset=row.value.get("preset", PermissionPreset.WORKSPACE_WRITE),
+        approval_timeout_seconds=int(row.value.get("approval_timeout_seconds", 300)),
+        require_approval_for_destructive_commands=bool(
+            row.value.get("require_approval_for_destructive_commands", True)
+        ),
+    )
+
+
+@router.get("/settings/tool-guard", response_model=ToolGuardSettings)
+def read_tool_guard_settings(db: Session = Depends(get_db)):
+    return get_tool_guard_settings(db)
+
+
+@router.put("/settings/tool-guard", response_model=ToolGuardSettings)
+def update_tool_guard_settings(
+    payload: ToolGuardSettings,
+    db: Session = Depends(get_db),
+):
+    row = db.query(AppSetting).filter(AppSetting.key == TOOL_GUARD_SETTINGS_KEY).first()
+    data = payload.model_dump(mode="json")
+    if not row:
+        row = AppSetting(key=TOOL_GUARD_SETTINGS_KEY, value=data)
+        db.add(row)
+    else:
+        row.value = data
+    db.commit()
+    db.refresh(row)
+    return ToolGuardSettings(**row.value)

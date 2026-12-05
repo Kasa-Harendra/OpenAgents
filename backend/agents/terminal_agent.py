@@ -17,9 +17,10 @@ from backend.agents.model_providers.agent_llms import get_agent_llm
 from backend.agents.prompts.prompts import TERMINAL_PROMPT, get_structured_prompt, get_agent_system_prompt
 from backend.agents.toolkits.terminal_toolkit import TerminalToolkit
 from backend.services.output_spiller import wrap_tools_with_spilling
+from backend.services.tool_guard import wrap_tools_with_guard
 
 toolkit = TerminalToolkit()
-tools = wrap_tools_with_spilling(toolkit.get_tools())
+tools = wrap_tools_with_guard(wrap_tools_with_spilling(toolkit.get_tools()))
 
 def get_agent():
     model = get_agent_llm('TerminalAgent')
@@ -27,6 +28,12 @@ def get_agent():
         return None
     
     prompt_str = get_agent_system_prompt('TerminalAgent', TERMINAL_PROMPT)
+    os_info = f"{platform.system()} ({platform.machine()})"
+    prompt_str = (
+        f"{prompt_str.rstrip()}\n\n"
+        f"ENVIRONMENT: Current host OS is {os_info}. "
+        f"Always choose and construct commands appropriate for {platform.system()}."
+    )
     structured_system_prompt = get_structured_prompt(model, prompt_str)
 
     return create_agent(
