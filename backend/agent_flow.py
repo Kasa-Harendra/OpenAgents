@@ -41,20 +41,27 @@ async def _get_agent(agent_name: str) -> CompiledStateGraph[AgentState[Any], Any
             from backend.agents.orchestrator_agent import orchestrator
             return orchestrator
         
-def _process_subtask(sub_task: str, context: List[Dict]) -> str:
-    context_prompt_template = """
-{response}
-"""
-    prompt_template = PromptTemplate.from_template(context_prompt_template)
+def _process_subtask(
+    sub_task: str,
+    context: List[Dict],
+    compacted_state: Optional[str] = None,
+) -> str:
+    sections: List[str] = [sub_task]
+    if compacted_state:
+        sections.append(compacted_state)
 
-    if len(context) != 0:
-        prev_rec = context[-1]
-        print(prev_rec)
-        processed_prompt = prompt_template.invoke(
-            {'agent': prev_rec['agent_name'], 'response': prev_rec['response']}
-        )
+    if context:
+        if len(context) == 1:
+            sections.append(str(context[0].get("response", "")))
+        else:
+            recent_lines = []
+            for rec in context:
+                agent = rec.get("agent_name", "Agent")
+                resp = rec.get("response", "")
+                recent_lines.append(f"[{agent}]: {resp}")
+            sections.append("RECENT SUBTASK OUTPUTS:\n" + "\n\n".join(recent_lines))
 
-    return sub_task if len(context) == 0 else sub_task + "\n" + str(processed_prompt)
+    return "\n\n".join(part for part in sections if part)
 
 def _evaluate_response(prompt: str, response: str):
     from backend.agents.evaluation_agent import agent as evaluation_agent
@@ -112,6 +119,7 @@ class OpenAgentsState(TypedDict):
     tasks: List[SubTask]
     current_task_index: int
     context: List[Dict]
+    compacted_state: str
     
     error: str
     status: str
@@ -142,12 +150,31 @@ async def decompose_task_node(state: OpenAgentsState, config: RunnableConfig) ->
     base_directory = state["base_directory"]
     history = state["history"]
 
+    compaction = await turn_engine.compact_context(
+        context=[],
+        history=history,
+        step_index=0,
+        agent_name="OrchestratorAgent",
+        existing_summary=state.get("compacted_state", ""),
+    )
+    retained_history = compaction.retained_history if compaction.compacted else list(history)
+    compacted_state = compaction.system_state_block or state.get("compacted_state", "")
+    orchestrator_history = (
+        [{"role": "system", "content": compacted_state}] + retained_history
+        if compacted_state
+        else retained_history
+    )
+
     snapshot = turn_engine.build_prompt_snapshot(
         step_index=0,
         agent_name="OrchestratorAgent",
         user_prompt=prompt,
-        prompt_sections={"phase": "decompose", "base_directory": base_directory},
-        history=history,
+        prompt_sections={
+            "phase": "decompose",
+            "base_directory": base_directory,
+            "compacted": compaction.compacted,
+        },
+        history=retained_history,
     )
     await session_event_service.record_event_async(
         session_id=session_id,
@@ -165,7 +192,7 @@ async def decompose_task_node(state: OpenAgentsState, config: RunnableConfig) ->
     try:
         from backend.agents.orchestrator_agent import orchestrator
         loop = asyncio.get_running_loop()
-        tasks = await loop.run_in_executor(None, orchestrator.decompose_task, prompt, base_directory, history)
+        tasks = await loop.run_in_executor(None, orchestrator.decompose_task, prompt, base_directory, orchestrator_history)
         print(f"DEBUG: decomposed tasks: {tasks}")
 
         await session_event_service.record_event_async(
@@ -180,7 +207,13 @@ async def decompose_task_node(state: OpenAgentsState, config: RunnableConfig) ->
         if callback:
             await callback(websocket_message(type="tasks_decomposed", content=tasks))
             
-        return {"tasks": tasks, "current_task_index": 0, "error": ""}
+        return {
+            "tasks": tasks,
+            "current_task_index": 0,
+            "history": retained_history,
+            "compacted_state": compacted_state,
+            "error": "",
+        }
     except Exception as e:
         error_str = str(e)
         print(f"DEBUG: Error in decompose_task: {error_str}")
@@ -267,7 +300,21 @@ async def execute_subtask_node(state: OpenAgentsState, config: RunnableConfig) -
             await callback(websocket_message(type="agent_error", content=error_msg))
         return {"error": error_msg}
         
-    processed_sub_task = _process_subtask(sub_task, context)
+    history = list(state.get("history", []))
+    compacted_state = state.get("compacted_state", "") or turn_engine.compacted_state
+    compaction = await turn_engine.compact_context(
+        context=context,
+        history=history,
+        step_index=step_index,
+        agent_name=agent_name,
+        existing_summary=compacted_state,
+    )
+    if compaction.compacted:
+        context = compaction.retained_context
+        history = compaction.retained_history
+        compacted_state = compaction.system_state_block
+
+    processed_sub_task = _process_subtask(sub_task, context, compacted_state=compacted_state)
 
     await session_event_service.record_event_async(
         session_id=session_id,
@@ -292,7 +339,7 @@ async def execute_subtask_node(state: OpenAgentsState, config: RunnableConfig) -
             turn_id=turn_id,
             step_index=step_index,
             turn_engine=turn_engine,
-            history=state.get("history"),
+            history=history,
         )
         if not ok:
             error_msg = f"{agent_name} failed to do - {sub_task}"
@@ -323,7 +370,7 @@ async def execute_subtask_node(state: OpenAgentsState, config: RunnableConfig) -
             agent_name="BrowserAgent",
             user_prompt=processed_sub_task,
             context=context,
-            history=state.get("history"),
+            history=history,
         )
         await session_event_service.record_event_async(
             session_id=session_id,
@@ -413,7 +460,12 @@ async def execute_subtask_node(state: OpenAgentsState, config: RunnableConfig) -
                 await callback(websocket_message(type="agent_error", content=error_msg))
             return {"error": error_msg}
 
-    return {"context": context, "current_task_index": current_index + 1}
+    return {
+        "context": context,
+        "history": history,
+        "compacted_state": turn_engine.compacted_state or compacted_state,
+        "current_task_index": current_index + 1,
+    }
 
 def router_node(state: OpenAgentsState):
     if state.get("error"):
@@ -492,6 +544,7 @@ async def execute(
         "tasks": [],
         "current_task_index": 0,
         "context": [],
+        "compacted_state": "",
         "error": "",
         "status": ""
     }

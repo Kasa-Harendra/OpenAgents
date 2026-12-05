@@ -295,6 +295,17 @@ def reconstruct_session_state(db: Session, session_id: str) -> Dict[str, Any]:
                     "response": response_text,
                 })
 
+        elif etype == SessionEventType.CONTEXT_COMPACTED.value and turn is not None:
+            turn.setdefault("compactions", []).append({
+                "seq": ev.seq,
+                "step_index": ev.step_index,
+                "agent_name": ev.agent_name,
+                "compacted_subtask_count": payload.get("compacted_subtask_count", 0),
+                "pruned_history_count": payload.get("pruned_history_count", 0),
+                "pruned_tool_payloads": payload.get("pruned_tool_payloads", 0),
+                "chars_saved": payload.get("chars_saved", 0),
+            })
+
     ordered_turns = [turns_by_id[t_id] for t_id in turn_order]
     return {
         "session_id": session_id,

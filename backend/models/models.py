@@ -30,6 +30,7 @@ class CustomAgent(Base):
     is_active = Column(Boolean, default=True)
     created_at = Column(DateTime(timezone=True), default=lambda: datetime.datetime.now(datetime.timezone.utc))
     updated_at = Column(DateTime(timezone=True), default=lambda: datetime.datetime.now(datetime.timezone.utc), onupdate=lambda: datetime.datetime.now(datetime.timezone.utc))
+
 class AgentConfig(Base):
     __tablename__ = "agent_configs"
 
@@ -74,6 +75,17 @@ class Conversation(Base):
     last_message_preview = Column(String, nullable=True)
     created_at = Column(DateTime(timezone=True), default=lambda: datetime.datetime.now(datetime.timezone.utc))
     updated_at = Column(DateTime(timezone=True), default=lambda: datetime.datetime.now(datetime.timezone.utc), onupdate=lambda: datetime.datetime.now(datetime.timezone.utc))
+
+class AppSetting(Base):
+    __tablename__ = "app_settings"
+
+    key = Column(String, primary_key=True, index=True)
+    value = Column(JSON, nullable=False, default=dict)
+    updated_at = Column(DateTime(timezone=True), onupdate=func.now(), default=func.now())
+
+class ContextCompactionSettings(BaseModel):
+    llm_compaction_enabled: bool = False
+    agent_name: str = "Coordinator"
 
 # Pydantic Models
 class agent_config_base(BaseModel):
@@ -247,6 +259,7 @@ class SessionEventType(str, Enum):
     USER_QUESTION_ANSWERED = "user_question/answered"
     SUBAGENT_SPAWNED = "subagent/spawned"
     SUBAGENT_COMPLETED = "subagent/completed"
+    CONTEXT_COMPACTED = "context/compacted"
 
 
 class SessionEvent(Base):

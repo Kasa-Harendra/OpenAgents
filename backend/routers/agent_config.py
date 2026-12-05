@@ -9,7 +9,8 @@ if project_root not in sys.path:
 from backend.db.database import engine, Base, get_db
 from backend.models.models import (
     AgentConfig, agent_config_create, agent_config_response, websocket_message,
-    MCPServer, mcp_server_create, mcp_server_response, AgentPrompt, agent_prompt_create, agent_prompt_response
+    MCPServer, mcp_server_create, mcp_server_response, AgentPrompt, agent_prompt_create, agent_prompt_response,
+    AppSetting, ContextCompactionSettings,
 )
 from backend.agents.prompts.prompts import (
     ORCHESTRATOR_PROMPT_BASE, FILE_SYSTEM_PROMPT, TERMINAL_PROMPT,
@@ -187,3 +188,39 @@ def update_prompt(agent_name: str, prompt_update: agent_prompt_create, db: Sessi
     db.refresh(db_prompt)
     
     return db_prompt
+
+
+COMPACTION_SETTINGS_KEY = "context_compaction"
+
+
+def get_context_compaction_settings(db: Session) -> ContextCompactionSettings:
+    """Load persisted ContextCompactionSettings, returning defaults if unset."""
+    row = db.query(AppSetting).filter(AppSetting.key == COMPACTION_SETTINGS_KEY).first()
+    if not row or not isinstance(row.value, dict):
+        return ContextCompactionSettings()
+    return ContextCompactionSettings(
+        llm_compaction_enabled=bool(row.value.get("llm_compaction_enabled", False)),
+        agent_name=str(row.value.get("agent_name") or "Coordinator"),
+    )
+
+
+@router.get("/settings/compaction", response_model=ContextCompactionSettings)
+def read_compaction_settings(db: Session = Depends(get_db)):
+    return get_context_compaction_settings(db)
+
+
+@router.put("/settings/compaction", response_model=ContextCompactionSettings)
+def update_compaction_settings(
+    payload: ContextCompactionSettings,
+    db: Session = Depends(get_db),
+):
+    row = db.query(AppSetting).filter(AppSetting.key == COMPACTION_SETTINGS_KEY).first()
+    data = payload.model_dump()
+    if not row:
+        row = AppSetting(key=COMPACTION_SETTINGS_KEY, value=data)
+        db.add(row)
+    else:
+        row.value = data
+    db.commit()
+    db.refresh(row)
+    return ContextCompactionSettings(**row.value)

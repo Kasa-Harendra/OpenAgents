@@ -7,6 +7,11 @@ from pydantic import BaseModel, Field
 
 from backend.models.models import SessionEventType, websocket_message
 from backend.services import session_event_service
+from backend.services.context_compactor import (
+    CompactionResult,
+    ContextCompactor,
+    create_configured_compactor,
+)
 from backend.services.output_spiller import (
     DEFAULT_SPILL_THRESHOLD,
     SpillRecord,
@@ -167,6 +172,8 @@ class TurnEngine:
         retry_on_config_error: bool = False,
         initial_step_index: int = 0,
         spill_threshold: int = DEFAULT_SPILL_THRESHOLD,
+        compactor: Optional[ContextCompactor] = None,
+        compacted_state: Optional[str] = None,
     ):
         self.session_id = session_id
         self.turn_id = turn_id or str(uuid.uuid4())
@@ -177,6 +184,8 @@ class TurnEngine:
         self.retry_on_config_error = retry_on_config_error
         self._step_counter = initial_step_index
         self.spill_threshold = spill_threshold
+        self.compactor = compactor or create_configured_compactor()
+        self.compacted_state = compacted_state or ""
 
     def next_step_index(self) -> int:
         self._step_counter += 1
@@ -312,6 +321,38 @@ class TurnEngine:
             history_count=len(history) if history else 0,
         )
 
+    async def compact_context(
+        self,
+        context: Optional[List[Dict[str, Any]]] = None,
+        history: Optional[List[Dict[str, Any]]] = None,
+        step_index: Optional[int] = None,
+        agent_name: Optional[str] = None,
+        existing_summary: Optional[str] = None,
+    ) -> CompactionResult:
+        """Compact completed subtasks and prune stale tool payloads, recording an audit event."""
+        result = await self.compactor.compact(
+            context=context,
+            history=history,
+            existing_summary=existing_summary if existing_summary is not None else self.compacted_state,
+        )
+        if result.compacted:
+            self.compacted_state = result.system_state_block
+            await self._record_event(
+                SessionEventType.CONTEXT_COMPACTED,
+                step_index=step_index,
+                agent_name=agent_name,
+                payload={
+                    "compacted_subtask_count": result.compacted_subtask_count,
+                    "pruned_history_count": result.pruned_history_count,
+                    "pruned_tool_payloads": result.pruned_tool_payloads,
+                    "original_chars": result.original_chars,
+                    "compacted_chars": result.compacted_chars,
+                    "chars_saved": result.chars_saved,
+                    "system_state_preview": result.system_state_block[:500],
+                },
+            )
+        return result
+
     async def execute_step(
         self,
         agent: Any,
@@ -322,6 +363,7 @@ class TurnEngine:
         system_prompt: Optional[str] = None,
         prompt_sections: Optional[Dict[str, Any]] = None,
         recursion_limit: int = 100,
+        compacted_state: Optional[str] = None,
     ) -> StepResult:
         """
         Execute a single bounded step against a LangGraph/LangChain agent:
@@ -330,12 +372,23 @@ class TurnEngine:
         3. Evaluate response and record step/end
         """
         agent_name = getattr(agent, "name", None) or "Agent"
+        effective_compacted = compacted_state if compacted_state is not None else self.compacted_state
+        effective_prompt = (
+            f"{effective_compacted}\n\n{prompt}"
+            if effective_compacted and effective_compacted not in prompt
+            else prompt
+        )
+        snapshot_sections = dict(prompt_sections) if prompt_sections else {}
+        if effective_compacted:
+            snapshot_sections["compacted"] = True
+            snapshot_sections["compacted_chars"] = len(effective_compacted)
+
         snapshot = self.build_prompt_snapshot(
             step_index=step_index,
             agent_name=agent_name,
-            user_prompt=prompt,
+            user_prompt=effective_prompt,
             system_prompt=system_prompt,
-            prompt_sections=prompt_sections,
+            prompt_sections=snapshot_sections,
             context=context,
             history=history,
         )
@@ -363,7 +416,7 @@ class TurnEngine:
 
         try:
             async for event in agent.astream_events(
-                {"messages": [("user", prompt)]},
+                {"messages": [("user", effective_prompt)]},
                 version="v2",
                 config={"recursion_limit": recursion_limit},
             ):
@@ -660,6 +713,7 @@ class TurnEngine:
         agent_name = getattr(agent, "name", None) or "Agent"
         limit = max(1, max_steps if max_steps is not None else self.max_steps)
         step_results: List[StepResult] = []
+        active_history = list(history) if history is not None else None
 
         for attempt in range(limit):
             if start_step_index is not None and attempt == 0:
@@ -669,14 +723,27 @@ class TurnEngine:
             else:
                 step_idx = self.next_step_index()
 
+            if self.compactor.needs_compaction(context, active_history):
+                compaction = await self.compact_context(
+                    context=context,
+                    history=active_history,
+                    step_index=step_idx,
+                    agent_name=agent_name,
+                )
+                if compaction.compacted:
+                    context[:] = compaction.retained_context
+                    if active_history is not None:
+                        active_history = compaction.retained_history
+
             step_result = await self.execute_step(
                 agent=agent,
                 prompt=prompt,
                 step_index=step_idx,
                 context=context,
-                history=history,
+                history=active_history,
                 system_prompt=system_prompt,
                 prompt_sections=prompt_sections,
+                compacted_state=self.compacted_state,
             )
             step_results.append(step_result)
 

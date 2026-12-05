@@ -130,6 +130,14 @@ const SettingsPage: React.FC = () => {
   const [editingPrompt, setEditingPrompt] = useState<string | null>(null);
   const [promptEditForm, setPromptEditForm] = useState<AgentPrompt | null>(null);
   const [loading, setLoading] = useState(true);
+  const [compactionSettings, setCompactionSettings] = useState<{
+    llm_compaction_enabled: boolean;
+    agent_name: string;
+  }>({
+    llm_compaction_enabled: false,
+    agent_name: 'Coordinator',
+  });
+  const [savingCompaction, setSavingCompaction] = useState(false);
 
   // User-created Custom Agents
   const [customAgents, setCustomAgents] = useState<CustomAgent[]>([]);
@@ -448,6 +456,7 @@ const SettingsPage: React.FC = () => {
 
   useEffect(() => {
     fetchConfigs();
+    fetchCompactionSettings();
     fetchPrompts();
     fetchCustomAgents();
     fetchAvailableOptions();
@@ -455,6 +464,44 @@ const SettingsPage: React.FC = () => {
     fetchMcpPresets();
     fetchOAuthProviders();
   }, []);
+
+  const fetchCompactionSettings = async () => {
+    try {
+      const response = await axios.get(`${BASE_URL}/settings/compaction`);
+      if (response.data) {
+        setCompactionSettings({
+          llm_compaction_enabled: Boolean(response.data.llm_compaction_enabled),
+          agent_name: response.data.agent_name || 'Coordinator',
+        });
+      }
+    } catch (error) {
+      console.error('Failed to fetch compaction settings:', error);
+    }
+  };
+
+  const handleSaveCompactionSettings = async (next: {
+    llm_compaction_enabled: boolean;
+    agent_name: string;
+  }) => {
+    const previous = compactionSettings;
+    setCompactionSettings(next);
+    setSavingCompaction(true);
+    try {
+      const response = await axios.put(`${BASE_URL}/settings/compaction`, next);
+      setCompactionSettings(response.data);
+      toast.success(
+        next.llm_compaction_enabled
+          ? `LLM context compaction enabled (${next.agent_name})`
+          : 'Context compaction switched to deterministic mode'
+      );
+    } catch (error) {
+      console.error('Failed to update compaction settings:', error);
+      setCompactionSettings(previous);
+      toast.error('Failed to save context compaction settings');
+    } finally {
+      setSavingCompaction(false);
+    }
+  };
 
   const fetchConfigs = async () => {
     try {
@@ -1417,6 +1464,66 @@ const SettingsPage: React.FC = () => {
       <div className="flex-1 overflow-y-auto p-8 custom-scrollbar">
         {activeTab === 'agents' ? (
           <div className="max-w-4xl mx-auto space-y-6">
+            {/* Context Compaction Settings */}
+            <div className="bg-card border border-border rounded-xl p-6 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+              <div className="space-y-1">
+                <div className="flex items-center gap-2">
+                  <Sparkles size={16} className="text-primary" />
+                  <h3 className="text-sm font-semibold text-foreground">LLM Context Compaction</h3>
+                </div>
+                <p className="text-xs text-muted-foreground">
+                  {compactionSettings.llm_compaction_enabled
+                    ? `Summarizing older subtasks & history using ${compactionSettings.agent_name} (with deterministic fallback).`
+                    : 'Using fast deterministic extractive summarization & stale tool payload pruning.'}
+                </p>
+              </div>
+              <div className="flex items-center gap-3 shrink-0">
+                {compactionSettings.llm_compaction_enabled && (
+                  <select
+                    aria-label="Compaction summarizer agent"
+                    value={compactionSettings.agent_name}
+                    disabled={savingCompaction}
+                    onChange={(e) =>
+                      handleSaveCompactionSettings({
+                        ...compactionSettings,
+                        agent_name: e.target.value,
+                      })
+                    }
+                    className="px-3 py-1.5 text-xs bg-background border border-border rounded-lg focus:outline-none focus:ring-2 focus:ring-primary"
+                  >
+                    {(configs.length > 0 ? configs : [{ agent_name: 'Coordinator' } as AgentConfig]).map((c) => (
+                      <option key={c.agent_name} value={c.agent_name}>
+                        {c.agent_name}
+                      </option>
+                    ))}
+                  </select>
+                )}
+                <button
+                  type="button"
+                  role="switch"
+                  aria-checked={compactionSettings.llm_compaction_enabled}
+                  disabled={savingCompaction}
+                  onClick={() =>
+                    handleSaveCompactionSettings({
+                      ...compactionSettings,
+                      llm_compaction_enabled: !compactionSettings.llm_compaction_enabled,
+                    })
+                  }
+                  className={cn(
+                    "relative inline-flex h-6 w-11 items-center rounded-full transition-colors focus:outline-none focus:ring-2 focus:ring-primary focus:ring-offset-2",
+                    compactionSettings.llm_compaction_enabled ? "bg-primary" : "bg-muted"
+                  )}
+                >
+                  <span
+                    className={cn(
+                      "inline-block h-4 w-4 transform rounded-full bg-white transition-transform",
+                      compactionSettings.llm_compaction_enabled ? "translate-x-6" : "translate-x-1"
+                    )}
+                  />
+                </button>
+              </div>
+            </div>
+
             {loading ? (
               <div className="flex justify-center py-12">
                 <div className="animate-spin rounded-full h-8 w-8 border-b-2 border-primary"></div>

@@ -60,15 +60,26 @@ async def chat_node(state: ChatState, config: RunnableConfig) -> Dict:
             await callback(websocket_message(type="error", content=error_msg))
         return {"error": error_msg}
 
-    system_prompt_str = get_agent_system_prompt("ChatMode", "You are helpful assistant")
-    messages = [SystemMessage(content=system_prompt_str)]
+    raw_history = state.get("history", [])
+    compaction = await turn_engine.compact_context(
+        context=[],
+        history=raw_history,
+        step_index=1,
+        agent_name=agent_name,
+    )
+    effective_history = compaction.retained_history if compaction.compacted else raw_history
 
-    for msg in state.get("history", []):
+    system_prompt_str = get_agent_system_prompt("ChatMode", "You are helpful assistant")
+    messages: List[BaseMessage] = [SystemMessage(content=system_prompt_str)]
+    if compaction.compacted and compaction.system_state_block:
+        messages.append(SystemMessage(content=compaction.system_state_block))
+
+    for msg in effective_history:
         role = msg.get("role", "")
         content = msg.get("content", "")
         if role == "user":
             messages.append(HumanMessage(content=content))
-        elif role == "agent":
+        elif role in ("agent", "assistant"):
             messages.append(AIMessage(content=content))
 
     messages.append(HumanMessage(content=state["prompt"]))
@@ -80,7 +91,7 @@ async def chat_node(state: ChatState, config: RunnableConfig) -> Dict:
         agent_name=agent_name,
         step_index=1,
         system_prompt=system_prompt_str,
-        history=state.get("history"),
+        history=effective_history,
     )
     if step_result.status == "completed":
         return {"response": step_result.response, "error": ""}
