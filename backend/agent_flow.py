@@ -9,7 +9,8 @@ project_root = os.path.dirname(current_dir)
 if project_root not in sys.path:
     sys.path.insert(0, project_root)
 
-from backend.models.models import websocket_message
+from backend.models.models import websocket_message, SessionEventType
+from backend.services import session_event_service
 from langgraph.graph.state import CompiledStateGraph
 from langgraph.graph import StateGraph, START, END
 from langchain.agents.middleware.types import (AgentState, _InputAgentState, _OutputAgentState)
@@ -74,7 +75,15 @@ def _evaluate_response(prompt: str, response: str):
         print(f"Error in evaluation_agent: {e}")
         return True
 
-async def _invoke_agent(agent: CompiledStateGraph, prompt: str, context: list, callback=None):
+async def _invoke_agent(
+    agent: CompiledStateGraph,
+    prompt: str,
+    context: list,
+    callback=None,
+    session_id: Optional[str] = None,
+    turn_id: Optional[str] = None,
+    step_index: Optional[int] = None,
+):
     MAX_RETRIES = 3
 
     while MAX_RETRIES > 0:
@@ -98,6 +107,14 @@ async def _invoke_agent(agent: CompiledStateGraph, prompt: str, context: list, c
                     content = event["data"]["chunk"].content
                     if content:
                         agent_rec["response"] += content
+                        await session_event_service.record_event_async(
+                            session_id=session_id,
+                            turn_id=turn_id,
+                            step_index=step_index,
+                            event_type=SessionEventType.MESSAGE_CHUNK,
+                            agent_name=agent.name,
+                            payload={"chunk": content},
+                        )
                         if callback:
                             await callback(websocket_message(
                                 type="content_chunk",
@@ -108,6 +125,18 @@ async def _invoke_agent(agent: CompiledStateGraph, prompt: str, context: list, c
                 # Tool output streaming
                 elif kind == "on_tool_end":
                     tool_output = event["data"]["output"]
+                    await session_event_service.record_event_async(
+                        session_id=session_id,
+                        turn_id=turn_id,
+                        step_index=step_index,
+                        event_type=SessionEventType.TOOL_EXECUTION_END,
+                        agent_name=agent.name,
+                        payload={
+                            "tool_name": event.get("name"),
+                            "status": "completed",
+                            "output": str(tool_output)[:2000],
+                        },
+                    )
                     if callback:
                         await callback(websocket_message(
                             type="tool_output",
@@ -117,6 +146,18 @@ async def _invoke_agent(agent: CompiledStateGraph, prompt: str, context: list, c
                 
                 elif kind == "on_tool_error":
                     tool_error = event["data"]["error"]
+                    await session_event_service.record_event_async(
+                        session_id=session_id,
+                        turn_id=turn_id,
+                        step_index=step_index,
+                        event_type=SessionEventType.TOOL_EXECUTION_END,
+                        agent_name=agent.name,
+                        payload={
+                            "tool_name": event.get("name"),
+                            "status": "error",
+                            "error": str(tool_error),
+                        },
+                    )
                     if callback:
                         await callback(websocket_message(
                             type="tool_error",
@@ -127,6 +168,17 @@ async def _invoke_agent(agent: CompiledStateGraph, prompt: str, context: list, c
                 # Status updates
                 elif kind == "on_tool_start":
                     tool_name = event["name"]
+                    await session_event_service.record_event_async(
+                        session_id=session_id,
+                        turn_id=turn_id,
+                        step_index=step_index,
+                        event_type=SessionEventType.TOOL_EXECUTION_START,
+                        agent_name=agent.name,
+                        payload={
+                            "tool_name": tool_name,
+                            "input": str(event.get("data", {}).get("input", ""))[:1000],
+                        },
+                    )
                     if callback:
                         await callback(websocket_message(
                             type="status",
@@ -170,6 +222,8 @@ class OpenAgentsState(TypedDict):
     prompt: str
     base_directory: str
     history: List[Dict]
+    session_id: Optional[str]
+    turn_id: Optional[str]
     
     tasks: List[SubTask]
     current_task_index: int
@@ -181,10 +235,21 @@ class OpenAgentsState(TypedDict):
 # --- Nodes ---
 async def decompose_task_node(state: OpenAgentsState, config: RunnableConfig) -> Dict:
     callback = config.get("configurable", {}).get("callback")
+    session_id = state.get("session_id")
+    turn_id = state.get("turn_id")
     
     prompt = state["prompt"]
     base_directory = state["base_directory"]
     history = state["history"]
+
+    await session_event_service.record_event_async(
+        session_id=session_id,
+        turn_id=turn_id,
+        step_index=0,
+        event_type=SessionEventType.STEP_START,
+        agent_name="OrchestratorAgent",
+        payload={"phase": "decompose", "prompt": prompt},
+    )
 
     if callback:
         await callback(websocket_message(type="status", content="Decomposing task..."))
@@ -195,6 +260,15 @@ async def decompose_task_node(state: OpenAgentsState, config: RunnableConfig) ->
         loop = asyncio.get_running_loop()
         tasks = await loop.run_in_executor(None, orchestrator.decompose_task, prompt, base_directory, history)
         print(f"DEBUG: decomposed tasks: {tasks}")
+
+        await session_event_service.record_event_async(
+            session_id=session_id,
+            turn_id=turn_id,
+            step_index=0,
+            event_type=SessionEventType.STEP_END,
+            agent_name="OrchestratorAgent",
+            payload={"phase": "decompose", "status": "completed", "tasks": tasks},
+        )
         
         if callback:
             await callback(websocket_message(type="tasks_decomposed", content=tasks))
@@ -203,6 +277,14 @@ async def decompose_task_node(state: OpenAgentsState, config: RunnableConfig) ->
     except Exception as e:
         error_str = str(e)
         print(f"DEBUG: Error in decompose_task: {error_str}")
+        await session_event_service.record_event_async(
+            session_id=session_id,
+            turn_id=turn_id,
+            step_index=0,
+            event_type=SessionEventType.STEP_END,
+            agent_name="OrchestratorAgent",
+            payload={"phase": "decompose", "status": "failed", "error": error_str},
+        )
         is_agent_error = _is_agent_config_error(error_str)
         if callback:
             await callback(websocket_message(
@@ -213,6 +295,8 @@ async def decompose_task_node(state: OpenAgentsState, config: RunnableConfig) ->
 
 async def execute_subtask_node(state: OpenAgentsState, config: RunnableConfig) -> Dict:
     callback = config.get("configurable", {}).get("callback")
+    session_id = state.get("session_id")
+    turn_id = state.get("turn_id")
     
     tasks = state.get("tasks", [])
     current_index = state.get("current_task_index", 0)
@@ -224,13 +308,31 @@ async def execute_subtask_node(state: OpenAgentsState, config: RunnableConfig) -
     task = tasks[current_index]
     agent_name = task.get("agent")
     sub_task = task.get("subtask")
+    step_index = current_index + 1
     
     print(f"DEBUG: processing task for agent: {agent_name}")
+
+    await session_event_service.record_event_async(
+        session_id=session_id,
+        turn_id=turn_id,
+        step_index=step_index,
+        event_type=SessionEventType.STEP_START,
+        agent_name=agent_name,
+        payload={"subtask": sub_task},
+    )
     
     # Check if agent is configured
     from backend.agents.model_providers.agent_llms import get_agent_llm
     if agent_name != "Coordinator" and not get_agent_llm(agent_name):
         error_msg = f"Agent '{agent_name}' is not configured. Please go to Settings to set it up."
+        await session_event_service.record_event_async(
+            session_id=session_id,
+            turn_id=turn_id,
+            step_index=step_index,
+            event_type=SessionEventType.STEP_END,
+            agent_name=agent_name,
+            payload={"status": "failed", "error": error_msg},
+        )
         if callback:
             await callback(websocket_message(type="agent_error", content=error_msg))
         return {"error": error_msg}
@@ -238,20 +340,72 @@ async def execute_subtask_node(state: OpenAgentsState, config: RunnableConfig) -
     agent = await _get_agent(agent_name)
     if agent is None:
         error_msg = f"Agent '{agent_name}' failed to initialize. Please check its configuration."
+        await session_event_service.record_event_async(
+            session_id=session_id,
+            turn_id=turn_id,
+            step_index=step_index,
+            event_type=SessionEventType.STEP_END,
+            agent_name=agent_name,
+            payload={"status": "failed", "error": error_msg},
+        )
         if callback:
             await callback(websocket_message(type="agent_error", content=error_msg))
         return {"error": error_msg}
         
     processed_sub_task = _process_subtask(sub_task, context)
 
+    await session_event_service.record_event_async(
+        session_id=session_id,
+        turn_id=turn_id,
+        step_index=step_index,
+        event_type=SessionEventType.SUBAGENT_SPAWNED,
+        agent_name=agent_name,
+        payload={"subtask": sub_task},
+    )
+
     if callback:
         await callback(websocket_message(type="agent_start", agent_name=agent_name, content=sub_task))
 
     if agent_name in ["FileSystemAgent", "TerminalAgent", "ResearchAgent", "IntegratorAgent"]:
         print(f"DEBUG: invoking {agent_name}")
-        if not (await _invoke_agent(agent, processed_sub_task, context, callback)):
+        ok = await _invoke_agent(
+            agent,
+            processed_sub_task,
+            context,
+            callback,
+            session_id=session_id,
+            turn_id=turn_id,
+            step_index=step_index,
+        )
+        if not ok:
             error_msg = f"{agent_name} failed to do - {sub_task}"
+            await session_event_service.record_event_async(
+                session_id=session_id,
+                turn_id=turn_id,
+                step_index=step_index,
+                event_type=SessionEventType.SUBAGENT_COMPLETED,
+                agent_name=agent_name,
+                payload={"status": "failed", "error": error_msg},
+            )
+            await session_event_service.record_event_async(
+                session_id=session_id,
+                turn_id=turn_id,
+                step_index=step_index,
+                event_type=SessionEventType.STEP_END,
+                agent_name=agent_name,
+                payload={"status": "failed", "error": error_msg},
+            )
             return {"error": error_msg}
+
+        last_response = context[-1]["response"] if context else ""
+        await session_event_service.record_event_async(
+            session_id=session_id,
+            turn_id=turn_id,
+            step_index=step_index,
+            event_type=SessionEventType.SUBAGENT_COMPLETED,
+            agent_name=agent_name,
+            payload={"status": "completed", "response": last_response},
+        )
 
     elif agent_name in ["BrowserAgent"]:
         print(f"DEBUG: invoking BrowserAgent subprocess")
@@ -272,21 +426,69 @@ async def execute_subtask_node(state: OpenAgentsState, config: RunnableConfig) -
             if process.returncode == 0 and res != "Failed":
                 print(f"DEBUG: BrowserAgent subprocess output: {res}")
                 context.append({"id": str(uuid.uuid1()), "agent_name": "BrowserAgent", "response": res})
+                await session_event_service.record_event_async(
+                    session_id=session_id,
+                    turn_id=turn_id,
+                    step_index=step_index,
+                    event_type=SessionEventType.SUBAGENT_COMPLETED,
+                    agent_name="BrowserAgent",
+                    payload={"status": "completed", "response": res},
+                )
                 if callback:
                     await callback(websocket_message(type="agent_response", agent_name="BrowserAgent", content=res))
             else:
                 error_msg = f"BrowserAgent failed: {err if err else res}"
                 print(f"DEBUG: {error_msg}")
+                await session_event_service.record_event_async(
+                    session_id=session_id,
+                    turn_id=turn_id,
+                    step_index=step_index,
+                    event_type=SessionEventType.SUBAGENT_COMPLETED,
+                    agent_name="BrowserAgent",
+                    payload={"status": "failed", "error": error_msg},
+                )
+                await session_event_service.record_event_async(
+                    session_id=session_id,
+                    turn_id=turn_id,
+                    step_index=step_index,
+                    event_type=SessionEventType.STEP_END,
+                    agent_name="BrowserAgent",
+                    payload={"status": "failed", "error": error_msg},
+                )
                 if callback:
                     await callback(websocket_message(type="agent_error", content=error_msg))
                 return {"error": error_msg}
         except Exception as e:
             error_msg = f"Error launching BrowserAgent subprocess: {e}"
             print(f"DEBUG: {error_msg}")
+            await session_event_service.record_event_async(
+                session_id=session_id,
+                turn_id=turn_id,
+                step_index=step_index,
+                event_type=SessionEventType.SUBAGENT_COMPLETED,
+                agent_name="BrowserAgent",
+                payload={"status": "failed", "error": error_msg},
+            )
+            await session_event_service.record_event_async(
+                session_id=session_id,
+                turn_id=turn_id,
+                step_index=step_index,
+                event_type=SessionEventType.STEP_END,
+                agent_name="BrowserAgent",
+                payload={"status": "failed", "error": error_msg},
+            )
             if callback:
                 await callback(websocket_message(type="agent_error", content=error_msg))
             return {"error": error_msg}
 
+    await session_event_service.record_event_async(
+        session_id=session_id,
+        turn_id=turn_id,
+        step_index=step_index,
+        event_type=SessionEventType.STEP_END,
+        agent_name=agent_name,
+        payload={"status": "completed"},
+    )
     return {"context": context, "current_task_index": current_index + 1}
 
 def router_node(state: OpenAgentsState):
@@ -336,11 +538,20 @@ workflow.add_edge("final_node", END)
 
 multi_agent_graph = workflow.compile()
 
-async def execute(prompt, base_directory, history: List[Dict] = [], callback=None):
+async def execute(
+    prompt,
+    base_directory,
+    history: List[Dict] = [],
+    callback=None,
+    session_id: Optional[str] = None,
+    turn_id: Optional[str] = None,
+):
     initial_state = {
         "prompt": prompt,
         "base_directory": base_directory,
         "history": history,
+        "session_id": session_id,
+        "turn_id": turn_id,
         "tasks": [],
         "current_task_index": 0,
         "context": [],

@@ -89,9 +89,107 @@ def probe_mcp_server(data: ProbeRequest):
     """Probe an SSE/HTTP MCP endpoint dynamically to detect if OAuth authorization is required."""
     return oauth_manager.probe_endpoint(data.url)
 
+async def fetch_mcp_server_tools(
+    server_type: str,
+    command: Optional[str] = None,
+    args: Optional[List[str]] = None,
+    url: Optional[str] = None,
+    env: Optional[Dict[str, str]] = None,
+    timeout_sec: float = 12.0
+) -> Dict[str, Any]:
+    """
+    Connects to an MCP server via stdio or SSE, executes protocol handshake,
+    and calls tools/list to fetch all available tools.
+    """
+    import os
+    import anyio
+    from mcp import ClientSession, StdioServerParameters
+    from mcp.client.stdio import stdio_client
+    from mcp.client.sse import sse_client
+
+    tools: List[Dict[str, Any]] = []
+    server_info: Dict[str, Any] = {}
+
+    try:
+        with anyio.fail_after(timeout_sec):
+            if server_type == "stdio":
+                if not command:
+                    return {"success": False, "tools": [], "tool_count": 0, "error": "Command is required"}
+
+                merged_env = dict(os.environ)
+                if env:
+                    for k, v in env.items():
+                        if v is not None:
+                            merged_env[k] = str(v)
+
+                params = StdioServerParameters(
+                    command=command.strip(),
+                    args=args or [],
+                    env=merged_env
+                )
+                async with stdio_client(params) as (read, write):
+                    async with ClientSession(read, write) as session:
+                        init_res = await session.initialize()
+                        if hasattr(init_res, "server_info") and init_res.server_info:
+                            server_info = {
+                                "name": init_res.server_info.name,
+                                "version": getattr(init_res.server_info, "version", None)
+                            }
+                        tools_res = await session.list_tools()
+                        for t in tools_res.tools:
+                            tools.append({
+                                "name": t.name,
+                                "description": t.description or "",
+                                "input_schema": t.input_schema if hasattr(t, "input_schema") else getattr(t, "inputSchema", {})
+                            })
+            elif server_type == "sse":
+                if not url:
+                    return {"success": False, "tools": [], "tool_count": 0, "error": "URL is required"}
+
+                req_headers = {}
+                if env:
+                    for k, v in env.items():
+                        if not v:
+                            continue
+                        if k.lower() == "authorization":
+                            req_headers["Authorization"] = v
+                        elif k.upper().endswith("_TOKEN") or k.upper().endswith("_KEY") or k.upper() in ["TOKEN", "API_KEY", "BEARER_TOKEN", "ACCESS_TOKEN"]:
+                            if "Authorization" not in req_headers:
+                                req_headers["Authorization"] = f"Bearer {v}"
+
+                async with sse_client(url, headers=req_headers, timeout=timeout_sec) as (read, write):
+                    async with ClientSession(read, write) as session:
+                        init_res = await session.initialize()
+                        if hasattr(init_res, "server_info") and init_res.server_info:
+                            server_info = {
+                                "name": init_res.server_info.name,
+                                "version": getattr(init_res.server_info, "version", None)
+                            }
+                        tools_res = await session.list_tools()
+                        for t in tools_res.tools:
+                            tools.append({
+                                "name": t.name,
+                                "description": t.description or "",
+                                "input_schema": t.input_schema if hasattr(t, "input_schema") else getattr(t, "inputSchema", {})
+                            })
+
+        return {
+            "success": True,
+            "tools": tools,
+            "tool_count": len(tools),
+            "server_info": server_info
+        }
+    except Exception as e:
+        return {
+            "success": False,
+            "tools": [],
+            "tool_count": 0,
+            "error": str(e)
+        }
+
 @router.post("/check")
-def check_mcp_server(data: CheckServerRequest, db: Session = Depends(get_db)):
-    """Dynamically tests if an MCP server is working, detects if auth is required, and reports online / issue status."""
+async def check_mcp_server(data: CheckServerRequest, db: Session = Depends(get_db)):
+    """Dynamically tests if an MCP server is working, pulls all tools via MCP tools/list, and reports online / issue status."""
     server_id = data.server_id
     server_type = data.type.lower()
     
@@ -110,10 +208,12 @@ def check_mcp_server(data: CheckServerRequest, db: Session = Depends(get_db)):
     status_result = "issue"
     message = "Unknown error"
     probe_details = {}
+    tools_list = []
+    server_info = {}
 
     if server_type == "sse":
         if not data.url:
-            return {"status": "issue", "message": "Server SSE URL is required"}
+            return {"status": "issue", "message": "Server SSE URL is required", "tools": [], "tool_count": 0}
         
         # Prepare headers
         req_headers = {}
@@ -128,45 +228,67 @@ def check_mcp_server(data: CheckServerRequest, db: Session = Depends(get_db)):
         
         probe_res = oauth_manager.probe_endpoint(data.url, headers=req_headers)
         probe_details = probe_res
-        status_result = probe_res.get("status", "issue")
-        message = probe_res.get("message", "Checked")
+        probe_status = probe_res.get("status", "issue")
+
+        if probe_status == "auth_required":
+            status_result = "auth_required"
+            message = probe_res.get("message", "Authentication required")
+        elif probe_status == "online":
+            # Server is reachable - pull tools via MCP SSE client
+            tool_res = await fetch_mcp_server_tools("sse", url=data.url, env=data.env)
+            if tool_res["success"]:
+                status_result = "online"
+                tools_list = tool_res["tools"]
+                server_info = tool_res.get("server_info", {})
+                message = f"Online — {len(tools_list)} tools available"
+            else:
+                status_result = "online"
+                message = probe_res.get("message", "Server is online")
+        else:
+            status_result = "issue"
+            message = probe_res.get("message", "Server connection issue")
     else:
-        # stdio
+        # stdio server
         cmd = data.command
         if not cmd:
-            return {"status": "issue", "message": "Command is required for stdio server"}
+            return {"status": "issue", "message": "Command is required for stdio server", "tools": [], "tool_count": 0}
         
-        import shutil, subprocess
+        import shutil
         bin_path = shutil.which(cmd.strip())
         if not bin_path:
             status_result = "issue"
             message = f"Command '{cmd}' not found on system PATH"
         else:
-            try:
-                subprocess.run([bin_path, "--version"], capture_output=True, text=True, timeout=3)
+            tool_res = await fetch_mcp_server_tools("stdio", command=data.command, args=data.args, env=data.env)
+            if tool_res["success"]:
                 status_result = "online"
-                message = f"Executable '{cmd}' is available and ready"
-            except subprocess.TimeoutExpired:
-                status_result = "online"
-                message = f"Executable '{cmd}' started successfully"
-            except Exception as e:
+                tools_list = tool_res["tools"]
+                server_info = tool_res.get("server_info", {})
+                message = f"Online — {len(tools_list)} tools available"
+            else:
+                # If command runs but failed to initialize MCP, report specific error
                 status_result = "issue"
-                message = f"Failed to execute command: {str(e)}"
+                message = f"Failed to initialize MCP tools: {tool_res.get('error', 'Execution error')}"
     
     if server_record:
         server_record.status = status_result
         server_record.status_message = message
+        if tools_list:
+            server_record.tools = tools_list
         db.commit()
     
     return {
         "status": status_result,
         "message": message,
+        "tools": tools_list,
+        "tool_count": len(tools_list),
+        "server_info": server_info,
         **probe_details
     }
 
 @router.post("/{server_id}/check")
-def check_registered_server(server_id: str, db: Session = Depends(get_db)):
-    """Run live connection check for a specific registered MCP server."""
+async def check_registered_server(server_id: str, db: Session = Depends(get_db)):
+    """Run live connection check for a specific registered MCP server and pull tools."""
     server = db.query(MCPServer).filter(MCPServer.id == server_id).first()
     if not server:
         raise HTTPException(status_code=404, detail="MCP server not found.")
@@ -180,7 +302,7 @@ def check_registered_server(server_id: str, db: Session = Depends(get_db)):
         args=server.args,
         env=server.env
     )
-    return check_mcp_server(req, db)
+    return await check_mcp_server(req, db)
 
 @router.get("", response_model=List[mcp_server_response])
 def list_mcp_servers(db: Session = Depends(get_db)):
@@ -237,7 +359,8 @@ def register_mcp_server(data: mcp_server_create, db: Session = Depends(get_db)):
         env=initial_env,
         url=data.url.strip() if data.url else None,
         status=data.status or "online",
-        status_message=data.status_message or "Registered"
+        status_message=data.status_message or "Registered",
+        tools=data.tools or []
     )
     
     db.add(new_server)
@@ -295,6 +418,8 @@ def update_mcp_server(server_id: str, update_data: mcp_server_update, db: Sessio
         server.status = update_data.status
     if update_data.status_message is not None:
         server.status_message = update_data.status_message
+    if update_data.tools is not None:
+        server.tools = update_data.tools
         
     server.updated_at = datetime.datetime.now(datetime.timezone.utc)
     db.commit()

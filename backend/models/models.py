@@ -6,11 +6,12 @@ project_root = os.path.dirname(os.path.dirname(current_dir))
 if project_root not in sys.path:
     sys.path.insert(0, project_root)
 
-from sqlalchemy import Column, String, JSON, DateTime, Integer, Boolean
+from sqlalchemy import Column, String, JSON, DateTime, Integer, Boolean, Index, UniqueConstraint, event
 from sqlalchemy.sql import func
 from backend.db.database import Base
 from pydantic import BaseModel, ConfigDict
 from typing import Optional, Dict, Any, List
+from enum import Enum
 import datetime
 import uuid
 
@@ -60,6 +61,7 @@ class MCPServer(Base):
     url = Column(String, nullable=True)
     status = Column(String, default="offline")  # 'online', 'issue', 'auth_required', 'offline'
     status_message = Column(String, nullable=True)
+    tools = Column(JSON, default=list, nullable=True)
     updated_at = Column(DateTime(timezone=True), onupdate=func.now(), default=func.now())
 
 class Conversation(Base):
@@ -139,6 +141,7 @@ class mcp_server_base(BaseModel):
     url: Optional[str] = None
     status: Optional[str] = "offline"
     status_message: Optional[str] = None
+    tools: Optional[List[Dict[str, Any]]] = None
 
 class mcp_server_create(mcp_server_base):
     id: Optional[str] = None
@@ -152,6 +155,7 @@ class mcp_server_update(BaseModel):
     url: Optional[str] = None
     status: Optional[str] = None
     status_message: Optional[str] = None
+    tools: Optional[List[Dict[str, Any]]] = None
 
 class mcp_server_response(mcp_server_base):
     id: str
@@ -222,3 +226,90 @@ class CustomAgentResponse(CustomAgentBase):
 
     class Config:
         from_attributes = True
+
+
+# --- Event Sourcing: Append-Only SessionEvent Log ---
+
+class SessionEventType(str, Enum):
+    TURN_START = "turn/start"
+    TURN_END = "turn/end"
+    STEP_START = "step/start"
+    STEP_END = "step/end"
+    THOUGHT_CHUNK = "thought/chunk"
+    MESSAGE_CHUNK = "message/chunk"
+    TOOL_ADMISSION_REQUESTED = "tool/admission_requested"
+    TOOL_APPROVED = "tool/approved"
+    TOOL_REJECTED = "tool/rejected"
+    TOOL_EXECUTION_START = "tool/execution_start"
+    TOOL_EXECUTION_END = "tool/execution_end"
+    TOOL_SPILLED = "tool/spilled"
+    USER_QUESTION_ASKED = "user_question/asked"
+    USER_QUESTION_ANSWERED = "user_question/answered"
+    SUBAGENT_SPAWNED = "subagent/spawned"
+    SUBAGENT_COMPLETED = "subagent/completed"
+
+
+class SessionEvent(Base):
+    """Immutable, append-only event log for session execution (Event Sourcing)."""
+    __tablename__ = "session_events"
+    __table_args__ = (
+        UniqueConstraint("session_id", "seq", name="uq_session_events_session_seq"),
+        Index("ix_session_events_session_seq", "session_id", "seq"),
+        Index("ix_session_events_session_turn", "session_id", "turn_id"),
+    )
+
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    event_id = Column(String(36), unique=True, index=True, nullable=False, default=lambda: str(uuid.uuid4()))
+    session_id = Column(String, index=True, nullable=False)
+    turn_id = Column(String(36), index=True, nullable=True)
+    step_index = Column(Integer, nullable=True)
+    seq = Column(Integer, nullable=False)
+    event_type = Column(String(64), index=True, nullable=False)
+    agent_name = Column(String(255), nullable=True)
+    payload = Column(JSON, nullable=False, default=dict)
+    created_at = Column(
+        DateTime(timezone=True),
+        nullable=False,
+        default=lambda: datetime.datetime.now(datetime.timezone.utc),
+    )
+
+
+@event.listens_for(SessionEvent, "before_update")
+def _prevent_session_event_update(mapper, connection, target):
+    raise ValueError("SessionEvent records are immutable and append-only; updates are forbidden.")
+
+
+@event.listens_for(SessionEvent, "before_delete")
+def _prevent_session_event_delete(mapper, connection, target):
+    raise ValueError("SessionEvent records are immutable and append-only; deletes are forbidden.")
+
+
+class SessionEventResponse(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: int
+    event_id: str
+    session_id: str
+    turn_id: Optional[str] = None
+    step_index: Optional[int] = None
+    seq: int
+    event_type: str
+    agent_name: Optional[str] = None
+    payload: Dict[str, Any] = {}
+    created_at: datetime.datetime
+
+
+class SessionEventReplayResponse(BaseModel):
+    session_id: str
+    after_seq: int
+    latest_seq: int
+    events: List[SessionEventResponse]
+
+
+class SessionResumeState(BaseModel):
+    session_id: str
+    last_seq: int
+    active_turn_id: Optional[str] = None
+    is_crashed_or_incomplete: bool = False
+    turns: List[Dict[str, Any]] = []
+    context: List[Dict[str, Any]] = []

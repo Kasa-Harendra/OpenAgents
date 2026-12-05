@@ -8,9 +8,19 @@ if project_root not in sys.path:
     sys.path.insert(0, project_root)
 
 from backend.db.database import engine, Base, get_db, SessionLocal
-from backend.models.models import Conversation, AgentConfig, agent_config_create, agent_config_response, websocket_message, UserRequest
+from backend.models.models import (
+    Conversation,
+    AgentConfig,
+    SessionEvent,
+    SessionEventType,
+    agent_config_create,
+    agent_config_response,
+    websocket_message,
+    UserRequest,
+)
 from backend.services.websocket_manager import manager
 from backend.services import conversation_service
+from backend.services import session_event_service
 from backend.chat_flow import handle_general_chat
 from backend.agent_flow import execute
 from backend.routers.agent_config import router as config_router, init_db
@@ -19,6 +29,7 @@ from backend.routers.conversations import router as conversations_router
 from backend.routers.custom_agents import router as custom_agents_router
 from backend.routers.mcp_servers import router as mcp_servers_router
 from backend.routers.oauth import router as oauth_router
+from backend.routers.session_events import router as session_events_router
 
 import json
 import asyncio
@@ -40,6 +51,8 @@ def check_and_migrate_db():
                 conn.execute(text("ALTER TABLE mcp_servers ADD COLUMN status VARCHAR DEFAULT 'offline'"))
             if "status_message" not in cols:
                 conn.execute(text("ALTER TABLE mcp_servers ADD COLUMN status_message VARCHAR DEFAULT NULL"))
+            if "tools" not in cols:
+                conn.execute(text("ALTER TABLE mcp_servers ADD COLUMN tools JSON DEFAULT '[]'"))
             conn.commit()
     except Exception as e:
         print(f"[DB Migration] Check skipped or failed: {e}")
@@ -67,6 +80,7 @@ app.include_router(conversations_router)
 app.include_router(custom_agents_router, tags=["custom_agents"])
 app.include_router(mcp_servers_router, tags=["mcp_servers"])
 app.include_router(oauth_router, tags=["oauth"])
+app.include_router(session_events_router)
 
 active_tasks: Dict[str, asyncio.Task] = {}
 
@@ -85,6 +99,39 @@ async def websocket_endpoint(websocket: WebSocket):
                         await manager.send_json_safe(websocket_message(type="status", content="Execution cancelled by user.", session_id=session_id), websocket)
                     continue
 
+                if msg_data.get("action") == "replay":
+                    session_id = msg_data.get("session_id")
+                    after_seq = int(msg_data.get("after_seq", 0) or 0)
+                    if session_id:
+                        replay_db = SessionLocal()
+                        try:
+                            events = session_event_service.get_events(
+                                replay_db,
+                                session_id=session_id,
+                                after_seq=after_seq,
+                            )
+                            for ev in events:
+                                await manager.send_json_safe(
+                                    websocket_message(
+                                        type="session_event",
+                                        session_id=session_id,
+                                        agent_name=ev.agent_name,
+                                        step=ev.step_index,
+                                        content={
+                                            "event_id": ev.event_id,
+                                            "turn_id": ev.turn_id,
+                                            "seq": ev.seq,
+                                            "event_type": ev.event_type,
+                                            "payload": ev.payload,
+                                            "created_at": ev.created_at.isoformat() if ev.created_at else None,
+                                        },
+                                    ),
+                                    websocket,
+                                )
+                        finally:
+                            replay_db.close()
+                    continue
+
                 try:
                     request = UserRequest.model_validate(msg_data)
                 except Exception as e:
@@ -97,8 +144,9 @@ async def websocket_endpoint(websocket: WebSocket):
                 history = request.history or []
                 base_directory = request.base_directory
                 chat_mode = getattr(request, 'chat_mode', 'multiagent')
+                turn_id = str(uuid.uuid4())
 
-                # Persist user prompt to conversation storage
+                # Persist user prompt to conversation storage and append turn/start event
                 db_session = SessionLocal()
                 try:
                     conversation_service.append_message_to_conversation(
@@ -112,8 +160,19 @@ async def websocket_endpoint(websocket: WebSocket):
                         },
                         auto_title=True
                     )
+                    session_event_service.append_event(
+                        db_session,
+                        session_id=session_id,
+                        turn_id=turn_id,
+                        event_type=SessionEventType.TURN_START,
+                        payload={
+                            "prompt": prompt,
+                            "base_directory": base_directory,
+                            "chat_mode": chat_mode,
+                        },
+                    )
                 except Exception as e:
-                    print(f"Error persisting user message to conversation: {e}")
+                    print(f"Error persisting user message / turn start: {e}")
                 finally:
                     db_session.close()
 
@@ -144,15 +203,45 @@ async def websocket_endpoint(websocket: WebSocket):
                             callback_db.close()
 
                 async def run_task():
+                    turn_status = "completed"
+                    turn_error = None
                     try:
                         if chat_mode == "chat":
-                            await handle_general_chat(prompt, history, streaming_callback)
+                            await handle_general_chat(
+                                prompt,
+                                history,
+                                streaming_callback,
+                                session_id=session_id,
+                                turn_id=turn_id,
+                            )
                         else:
-                            await execute(prompt, base_directory=base_directory, history=history, callback=streaming_callback)
+                            await execute(
+                                prompt,
+                                base_directory=base_directory,
+                                history=history,
+                                callback=streaming_callback,
+                                session_id=session_id,
+                                turn_id=turn_id,
+                            )
                     except asyncio.CancelledError:
+                        turn_status = "cancelled"
+                        turn_error = "Execution cancelled by user."
                         print(f"Task for session {session_id} was cancelled")
                         await streaming_callback(websocket_message(type="error", content="Task execution stopped.", session_id=session_id))
+                    except Exception as exc:
+                        turn_status = "failed"
+                        turn_error = str(exc)
+                        await streaming_callback(websocket_message(type="error", content=turn_error, session_id=session_id))
                     finally:
+                        await session_event_service.record_event_async(
+                            session_id=session_id,
+                            turn_id=turn_id,
+                            event_type=SessionEventType.TURN_END,
+                            payload={
+                                "status": turn_status,
+                                "error": turn_error,
+                            },
+                        )
                         if session_id in active_tasks:
                             del active_tasks[session_id]
 
