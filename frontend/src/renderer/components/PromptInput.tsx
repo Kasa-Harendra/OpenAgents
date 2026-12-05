@@ -4,6 +4,7 @@ import { motion, AnimatePresence } from 'framer-motion';
 import { cn } from '../lib/utils';
 import { useChatStore } from '../stores/chatStore';
 import toast from '../utils/toast';
+import { open } from '@tauri-apps/plugin-dialog';
 
 interface PromptInputProps {
   onSend: (content: string) => void;
@@ -54,11 +55,12 @@ const PromptInput: React.FC<PromptInputProps> = ({
   const handleSelectDirectory = async () => {
     try {
       console.log('PromptInput: Requesting directory selection...');
-      // @ts-ignore
-      if (!(window as any).electron || !(window as any).electron.selectDirectory) {
-          throw new Error("Electron API 'selectDirectory' is not available. Please restart the app.");
-      }
-      const path = await (window as any).electron.selectDirectory();
+      const selected = await open({
+        directory: true,
+        multiple: false,
+        title: 'Select Base Directory',
+      });
+      const path = Array.isArray(selected) ? selected[0] : selected;
       console.log('PromptInput: Selected path:', path);
       if (path) {
         setBaseDirectory(path);

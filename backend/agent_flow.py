@@ -11,6 +11,7 @@ if project_root not in sys.path:
 
 from backend.models.models import websocket_message, SessionEventType
 from backend.services import session_event_service
+from backend.services.turn_engine import TurnEngine, is_agent_config_error
 from langgraph.graph.state import CompiledStateGraph
 from langgraph.graph import StateGraph, START, END
 from langchain.agents.middleware.types import (AgentState, _InputAgentState, _OutputAgentState)
@@ -20,14 +21,7 @@ from langchain_core.runnables import RunnableConfig
 # --- Helper Functions ---
 def _is_agent_config_error(error_str: str) -> bool:
     """Helper to determine if an error is likely a configuration or provider issue."""
-    error_lower = error_str.lower()
-    keywords = [
-        "api_key", "api key", "auth", "unauthorized", "quota", "limit", 
-        "unreachable", "connection", "timeout", "model", "not found", 
-        "does not exist", "404", "status code", "refused", "rate", "token", 
-        "invalid", "forbidden", "dns", "proxy", "bad request", "service unavailable"
-    ]
-    return any(kw in error_lower for kw in keywords)
+    return is_agent_config_error(error_str)
 
 async def _get_agent(agent_name: str) -> CompiledStateGraph[AgentState[Any], Any, _InputAgentState, _OutputAgentState[Any]]:
     match(agent_name):
@@ -83,134 +77,24 @@ async def _invoke_agent(
     session_id: Optional[str] = None,
     turn_id: Optional[str] = None,
     step_index: Optional[int] = None,
+    turn_engine: Optional[TurnEngine] = None,
+    history: Optional[List[Dict]] = None,
 ):
-    MAX_RETRIES = 3
-
-    while MAX_RETRIES > 0:
-        try:
-            agent_rec = {"id": str(uuid.uuid1()), "agent_name": agent.name, "response": ""}
-            
-            # Using astream_events to capture tokens and tool outputs
-            async for event in agent.astream_events(
-                {
-                    "messages": [
-                        ("user", prompt)
-                    ]
-                },
-                version="v2",
-                config={"recursion_limit": 100}
-            ):
-                kind = event["event"]
-                
-                # Token streaming for the final response
-                if kind == "on_chat_model_stream":
-                    content = event["data"]["chunk"].content
-                    if content:
-                        agent_rec["response"] += content
-                        await session_event_service.record_event_async(
-                            session_id=session_id,
-                            turn_id=turn_id,
-                            step_index=step_index,
-                            event_type=SessionEventType.MESSAGE_CHUNK,
-                            agent_name=agent.name,
-                            payload={"chunk": content},
-                        )
-                        if callback:
-                            await callback(websocket_message(
-                                type="content_chunk",
-                                agent_name=agent.name,
-                                chunk=content
-                            ))
-                
-                # Tool output streaming
-                elif kind == "on_tool_end":
-                    tool_output = event["data"]["output"]
-                    await session_event_service.record_event_async(
-                        session_id=session_id,
-                        turn_id=turn_id,
-                        step_index=step_index,
-                        event_type=SessionEventType.TOOL_EXECUTION_END,
-                        agent_name=agent.name,
-                        payload={
-                            "tool_name": event.get("name"),
-                            "status": "completed",
-                            "output": str(tool_output)[:2000],
-                        },
-                    )
-                    if callback:
-                        await callback(websocket_message(
-                            type="tool_output",
-                            agent_name=agent.name,
-                            content=str(tool_output)
-                        ))
-                
-                elif kind == "on_tool_error":
-                    tool_error = event["data"]["error"]
-                    await session_event_service.record_event_async(
-                        session_id=session_id,
-                        turn_id=turn_id,
-                        step_index=step_index,
-                        event_type=SessionEventType.TOOL_EXECUTION_END,
-                        agent_name=agent.name,
-                        payload={
-                            "tool_name": event.get("name"),
-                            "status": "error",
-                            "error": str(tool_error),
-                        },
-                    )
-                    if callback:
-                        await callback(websocket_message(
-                            type="tool_error",
-                            agent_name=agent.name,
-                            content=str(tool_error)
-                        ))
-
-                # Status updates
-                elif kind == "on_tool_start":
-                    tool_name = event["name"]
-                    await session_event_service.record_event_async(
-                        session_id=session_id,
-                        turn_id=turn_id,
-                        step_index=step_index,
-                        event_type=SessionEventType.TOOL_EXECUTION_START,
-                        agent_name=agent.name,
-                        payload={
-                            "tool_name": tool_name,
-                            "input": str(event.get("data", {}).get("input", ""))[:1000],
-                        },
-                    )
-                    if callback:
-                        await callback(websocket_message(
-                            type="status",
-                            content=f"Agent {agent.name} is running tool: {tool_name}..."
-                        ))
-
-            if(_evaluate_response(prompt, agent_rec["response"])):
-                context.append(agent_rec)
-                if callback:
-                    await callback(websocket_message(
-                        type="agent_response",
-                        agent_name=agent.name,
-                        content=agent_rec["response"]
-                    ))
-                return True # Success message
-            else:
-                MAX_RETRIES -= 1
-
-        except Exception as e:
-            error_str = str(e)
-            print(f"Error occured in {agent.name}: {error_str}")
-            
-            is_agent_error = _is_agent_config_error(error_str)
-            
-            if callback:
-                await callback(websocket_message(
-                    type="agent_error" if is_agent_error else "error",
-                    agent_name=agent.name,
-                    content=error_str
-                 ))
-            MAX_RETRIES -= 1
-    return False # Failure message
+    engine = turn_engine or TurnEngine(
+        session_id=session_id,
+        turn_id=turn_id,
+        callback=callback,
+        max_steps=3,
+        evaluator=_evaluate_response,
+    )
+    ok, _ = await engine.run_agent_steps(
+        agent=agent,
+        prompt=prompt,
+        context=context,
+        history=history,
+        start_step_index=step_index,
+    )
+    return ok
 
 
 # --- State Definition ---
@@ -232,23 +116,46 @@ class OpenAgentsState(TypedDict):
     error: str
     status: str
 
+def _get_or_create_turn_engine(
+    state: OpenAgentsState, config: RunnableConfig
+) -> TurnEngine:
+    configurable = config.get("configurable", {})
+    engine = configurable.get("turn_engine")
+    if isinstance(engine, TurnEngine):
+        return engine
+    return TurnEngine(
+        session_id=state.get("session_id"),
+        turn_id=state.get("turn_id"),
+        callback=configurable.get("callback"),
+        evaluator=_evaluate_response,
+    )
+
+
 # --- Nodes ---
 async def decompose_task_node(state: OpenAgentsState, config: RunnableConfig) -> Dict:
     callback = config.get("configurable", {}).get("callback")
     session_id = state.get("session_id")
     turn_id = state.get("turn_id")
+    turn_engine = _get_or_create_turn_engine(state, config)
     
     prompt = state["prompt"]
     base_directory = state["base_directory"]
     history = state["history"]
 
+    snapshot = turn_engine.build_prompt_snapshot(
+        step_index=0,
+        agent_name="OrchestratorAgent",
+        user_prompt=prompt,
+        prompt_sections={"phase": "decompose", "base_directory": base_directory},
+        history=history,
+    )
     await session_event_service.record_event_async(
         session_id=session_id,
-        turn_id=turn_id,
+        turn_id=turn_engine.turn_id if turn_id else None,
         step_index=0,
         event_type=SessionEventType.STEP_START,
         agent_name="OrchestratorAgent",
-        payload={"phase": "decompose", "prompt": prompt},
+        payload={"phase": "decompose", "prompt": prompt, "prompt_snapshot": snapshot.model_dump()},
     )
 
     if callback:
@@ -297,6 +204,7 @@ async def execute_subtask_node(state: OpenAgentsState, config: RunnableConfig) -
     callback = config.get("configurable", {}).get("callback")
     session_id = state.get("session_id")
     turn_id = state.get("turn_id")
+    turn_engine = _get_or_create_turn_engine(state, config)
     
     tasks = state.get("tasks", [])
     current_index = state.get("current_task_index", 0)
@@ -308,23 +216,22 @@ async def execute_subtask_node(state: OpenAgentsState, config: RunnableConfig) -
     task = tasks[current_index]
     agent_name = task.get("agent")
     sub_task = task.get("subtask")
-    step_index = current_index + 1
+    step_index = turn_engine.next_step_index()
     
     print(f"DEBUG: processing task for agent: {agent_name}")
-
-    await session_event_service.record_event_async(
-        session_id=session_id,
-        turn_id=turn_id,
-        step_index=step_index,
-        event_type=SessionEventType.STEP_START,
-        agent_name=agent_name,
-        payload={"subtask": sub_task},
-    )
     
     # Check if agent is configured
     from backend.agents.model_providers.agent_llms import get_agent_llm
     if agent_name != "Coordinator" and not get_agent_llm(agent_name):
         error_msg = f"Agent '{agent_name}' is not configured. Please go to Settings to set it up."
+        await session_event_service.record_event_async(
+            session_id=session_id,
+            turn_id=turn_id,
+            step_index=step_index,
+            event_type=SessionEventType.STEP_START,
+            agent_name=agent_name,
+            payload={"subtask": sub_task},
+        )
         await session_event_service.record_event_async(
             session_id=session_id,
             turn_id=turn_id,
@@ -340,6 +247,14 @@ async def execute_subtask_node(state: OpenAgentsState, config: RunnableConfig) -
     agent = await _get_agent(agent_name)
     if agent is None:
         error_msg = f"Agent '{agent_name}' failed to initialize. Please check its configuration."
+        await session_event_service.record_event_async(
+            session_id=session_id,
+            turn_id=turn_id,
+            step_index=step_index,
+            event_type=SessionEventType.STEP_START,
+            agent_name=agent_name,
+            payload={"subtask": sub_task},
+        )
         await session_event_service.record_event_async(
             session_id=session_id,
             turn_id=turn_id,
@@ -376,6 +291,8 @@ async def execute_subtask_node(state: OpenAgentsState, config: RunnableConfig) -
             session_id=session_id,
             turn_id=turn_id,
             step_index=step_index,
+            turn_engine=turn_engine,
+            history=state.get("history"),
         )
         if not ok:
             error_msg = f"{agent_name} failed to do - {sub_task}"
@@ -384,14 +301,6 @@ async def execute_subtask_node(state: OpenAgentsState, config: RunnableConfig) -
                 turn_id=turn_id,
                 step_index=step_index,
                 event_type=SessionEventType.SUBAGENT_COMPLETED,
-                agent_name=agent_name,
-                payload={"status": "failed", "error": error_msg},
-            )
-            await session_event_service.record_event_async(
-                session_id=session_id,
-                turn_id=turn_id,
-                step_index=step_index,
-                event_type=SessionEventType.STEP_END,
                 agent_name=agent_name,
                 payload={"status": "failed", "error": error_msg},
             )
@@ -409,6 +318,21 @@ async def execute_subtask_node(state: OpenAgentsState, config: RunnableConfig) -
 
     elif agent_name in ["BrowserAgent"]:
         print(f"DEBUG: invoking BrowserAgent subprocess")
+        snapshot = turn_engine.build_prompt_snapshot(
+            step_index=step_index,
+            agent_name="BrowserAgent",
+            user_prompt=processed_sub_task,
+            context=context,
+            history=state.get("history"),
+        )
+        await session_event_service.record_event_async(
+            session_id=session_id,
+            turn_id=turn_id,
+            step_index=step_index,
+            event_type=SessionEventType.STEP_START,
+            agent_name="BrowserAgent",
+            payload={"subtask": sub_task, "prompt_snapshot": snapshot.model_dump()},
+        )
         try:
             python_exe = sys.executable
             script_path = os.path.join(os.path.dirname(__file__), 'agents', 'browser_agent.py')
@@ -433,6 +357,14 @@ async def execute_subtask_node(state: OpenAgentsState, config: RunnableConfig) -
                     event_type=SessionEventType.SUBAGENT_COMPLETED,
                     agent_name="BrowserAgent",
                     payload={"status": "completed", "response": res},
+                )
+                await session_event_service.record_event_async(
+                    session_id=session_id,
+                    turn_id=turn_id,
+                    step_index=step_index,
+                    event_type=SessionEventType.STEP_END,
+                    agent_name="BrowserAgent",
+                    payload={"status": "completed"},
                 )
                 if callback:
                     await callback(websocket_message(type="agent_response", agent_name="BrowserAgent", content=res))
@@ -481,14 +413,6 @@ async def execute_subtask_node(state: OpenAgentsState, config: RunnableConfig) -
                 await callback(websocket_message(type="agent_error", content=error_msg))
             return {"error": error_msg}
 
-    await session_event_service.record_event_async(
-        session_id=session_id,
-        turn_id=turn_id,
-        step_index=step_index,
-        event_type=SessionEventType.STEP_END,
-        agent_name=agent_name,
-        payload={"status": "completed"},
-    )
     return {"context": context, "current_task_index": current_index + 1}
 
 def router_node(state: OpenAgentsState):
@@ -546,21 +470,51 @@ async def execute(
     session_id: Optional[str] = None,
     turn_id: Optional[str] = None,
 ):
+    manage_turn = bool(session_id and not turn_id)
+    turn_engine = TurnEngine(
+        session_id=session_id,
+        turn_id=turn_id,
+        callback=callback,
+        evaluator=_evaluate_response,
+    )
+    if manage_turn:
+        await turn_engine.start_turn(
+            prompt=prompt,
+            metadata={"base_directory": base_directory, "chat_mode": "multiagent"},
+        )
+
     initial_state = {
         "prompt": prompt,
         "base_directory": base_directory,
         "history": history,
         "session_id": session_id,
-        "turn_id": turn_id,
+        "turn_id": turn_engine.turn_id,
         "tasks": [],
         "current_task_index": 0,
         "context": [],
         "error": "",
         "status": ""
     }
-    config = {"configurable": {"callback": callback}}
-    
-    await multi_agent_graph.ainvoke(initial_state, config=config)
+    config = {"configurable": {"callback": callback, "turn_engine": turn_engine}}
+
+    turn_status = "completed"
+    turn_error: Optional[str] = None
+    try:
+        result_state = await multi_agent_graph.ainvoke(initial_state, config=config)
+        if isinstance(result_state, dict) and result_state.get("error"):
+            turn_status = "failed"
+            turn_error = result_state["error"]
+    except asyncio.CancelledError:
+        turn_status = "cancelled"
+        turn_error = "Execution cancelled."
+        raise
+    except Exception as exc:
+        turn_status = "failed"
+        turn_error = str(exc)
+        raise
+    finally:
+        if manage_turn:
+            await turn_engine.end_turn(status=turn_status, error=turn_error)
 
 async def main():
     await execute("Web Search about AI and save the results to `results.md`.", base_directory=".")

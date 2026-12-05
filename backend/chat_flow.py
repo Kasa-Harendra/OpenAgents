@@ -1,5 +1,6 @@
 import sys
 import os
+import asyncio
 from typing import List, Dict, Any, TypedDict, Optional
 
 current_dir = os.path.dirname(os.path.abspath(__file__))
@@ -9,6 +10,7 @@ if project_root not in sys.path:
 
 from backend.models.models import websocket_message, SessionEventType
 from backend.services import session_event_service
+from backend.services.turn_engine import TurnEngine
 from backend.agents.model_providers.agent_llms import get_agent_llm
 from backend.agents.prompts.prompts import get_agent_system_prompt
 from langchain_core.messages import SystemMessage, HumanMessage, AIMessage, BaseMessage
@@ -29,22 +31,26 @@ async def chat_node(state: ChatState, config: RunnableConfig) -> Dict:
     session_id = state.get("session_id")
     turn_id = state.get("turn_id")
     agent_name = "Coordinator (Chat)"
-
-    await session_event_service.record_event_async(
+    turn_engine = config.get("configurable", {}).get("turn_engine") or TurnEngine(
         session_id=session_id,
         turn_id=turn_id,
-        step_index=1,
-        event_type=SessionEventType.STEP_START,
-        agent_name=agent_name,
-        payload={"prompt": state["prompt"]},
+        callback=callback,
     )
-    
+
     model = get_agent_llm('Coordinator')
     if not model:
         error_msg = "Coordinator LLM not configured for chat."
         await session_event_service.record_event_async(
             session_id=session_id,
-            turn_id=turn_id,
+            turn_id=turn_engine.turn_id,
+            step_index=1,
+            event_type=SessionEventType.STEP_START,
+            agent_name=agent_name,
+            payload={"prompt": state["prompt"]},
+        )
+        await session_event_service.record_event_async(
+            session_id=session_id,
+            turn_id=turn_engine.turn_id,
             step_index=1,
             event_type=SessionEventType.STEP_END,
             agent_name=agent_name,
@@ -53,10 +59,10 @@ async def chat_node(state: ChatState, config: RunnableConfig) -> Dict:
         if callback:
             await callback(websocket_message(type="error", content=error_msg))
         return {"error": error_msg}
-        
+
     system_prompt_str = get_agent_system_prompt("ChatMode", "You are helpful assistant")
     messages = [SystemMessage(content=system_prompt_str)]
-    
+
     for msg in state.get("history", []):
         role = msg.get("role", "")
         content = msg.get("content", "")
@@ -64,60 +70,21 @@ async def chat_node(state: ChatState, config: RunnableConfig) -> Dict:
             messages.append(HumanMessage(content=content))
         elif role == "agent":
             messages.append(AIMessage(content=content))
-            
+
     messages.append(HumanMessage(content=state["prompt"]))
-    
-    try:
-        response_content = ""
-        async for chunk in model.astream(messages):
-            if chunk.content:
-                response_content += chunk.content
-                await session_event_service.record_event_async(
-                    session_id=session_id,
-                    turn_id=turn_id,
-                    step_index=1,
-                    event_type=SessionEventType.MESSAGE_CHUNK,
-                    agent_name=agent_name,
-                    payload={"chunk": chunk.content},
-                )
-                if callback:
-                    await callback(websocket_message(
-                        type="content_chunk",
-                        agent_name=agent_name,
-                        chunk=chunk.content
-                    ))
-        
-        await session_event_service.record_event_async(
-            session_id=session_id,
-            turn_id=turn_id,
-            step_index=1,
-            event_type=SessionEventType.STEP_END,
-            agent_name=agent_name,
-            payload={"status": "completed", "response": response_content},
-        )
-        if callback:
-            await callback(websocket_message(
-                type="agent_response",
-                agent_name=agent_name,
-                content=response_content
-            ))
-            await callback(websocket_message(type="complete", content="Chat completed."))
-            
-        return {"response": response_content, "error": ""}
-        
-    except Exception as e:
-        error_msg = f"Chat error: {str(e)}"
-        await session_event_service.record_event_async(
-            session_id=session_id,
-            turn_id=turn_id,
-            step_index=1,
-            event_type=SessionEventType.STEP_END,
-            agent_name=agent_name,
-            payload={"status": "failed", "error": error_msg},
-        )
-        if callback:
-            await callback(websocket_message(type="error", content=error_msg))
-        return {"error": error_msg}
+
+    step_result = await turn_engine.run_chat_step(
+        model=model,
+        messages=messages,
+        user_prompt=state["prompt"],
+        agent_name=agent_name,
+        step_index=1,
+        system_prompt=system_prompt_str,
+        history=state.get("history"),
+    )
+    if step_result.status == "completed":
+        return {"response": step_result.response, "error": ""}
+    return {"error": step_result.error or "Chat step failed."}
 
 
 # --- Graph Compilation ---
@@ -135,15 +102,41 @@ async def handle_general_chat(
     session_id: Optional[str] = None,
     turn_id: Optional[str] = None,
 ):
+    manage_turn = bool(session_id and not turn_id)
+    turn_engine = TurnEngine(
+        session_id=session_id,
+        turn_id=turn_id,
+        callback=callback,
+    )
+    if manage_turn:
+        await turn_engine.start_turn(prompt=prompt, metadata={"chat_mode": "chat"})
+
     initial_state = {
         "prompt": prompt,
         "history": history,
         "session_id": session_id,
-        "turn_id": turn_id,
+        "turn_id": turn_engine.turn_id,
         "messages": [],
         "response": "",
         "error": ""
     }
-    config = {"configurable": {"callback": callback}}
-    
-    await chat_graph.ainvoke(initial_state, config=config)
+    config = {"configurable": {"callback": callback, "turn_engine": turn_engine}}
+
+    turn_status = "completed"
+    turn_error: Optional[str] = None
+    try:
+        result_state = await chat_graph.ainvoke(initial_state, config=config)
+        if isinstance(result_state, dict) and result_state.get("error"):
+            turn_status = "failed"
+            turn_error = result_state["error"]
+    except asyncio.CancelledError:
+        turn_status = "cancelled"
+        turn_error = "Chat cancelled."
+        raise
+    except Exception as exc:
+        turn_status = "failed"
+        turn_error = str(exc)
+        raise
+    finally:
+        if manage_turn:
+            await turn_engine.end_turn(status=turn_status, error=turn_error)
